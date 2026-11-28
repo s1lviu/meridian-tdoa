@@ -157,7 +157,12 @@ async function selectObservation(id) {
     const ests = e.estimate ? [e.estimate] : e.hypotheses || [];
     const status = e.estimate ? "located" : ests.length || e.detected ? "undetermined" : "none";
     const ft8 = e.reference?.ft8;
-    const rx = e.receivers.map(r => `<div class="rx-row"><span class="rx-dot ${r.used ? "used" : r.confirmed ? "heard" : ""}"></span><span>${esc(r.label || r.id)}</span><span class="note">${r.used ? "used" : r.confirmed ? "timed" : esc(r.reason || "not confirmed")}</span></div>`).join("");
+    const rx = e.receivers.map(r => {
+      const dot = r.used ? "used" : r.confirmed ? "heard" : "";
+      const status = r.used ? "used" : r.confirmed ? "timed" : r.reason || "not confirmed";
+      return `<div class="rx-row${dot ? "" : " rx-with-reason"}"><span class="rx-dot ${dot}"></span>
+        <span>${esc(r.label || r.id)}</span><span class="note">${esc(status)}</span></div>`;
+    }).join("");
     const pairs = e.pairs.slice(0, 40).map(p => `<div class="pair-row"><span>${esc(p.a.slice(0, 8))}→${esc(p.b.slice(0, 8))}</span><span>${us(p.delay_us)} ± ${us(p.sigma_us)}</span><span class="${p.accepted ? "good" : "bad"}">${p.accepted ? "accepted" : "rejected"}</span></div>`).join("");
     showInspection(selection, `<h3>${esc(selection.title)}</h3><p class="sub">${esc(utc(e.start_utc))} · ${freq(e.frequency_hz)}</p>
       <p><span class="status-pill ${!e.estimate && areas.length ? "ambiguous" : status}">${status === "located" ? "Located" : status === "undetermined" ? "Position undetermined" : "No detection"}</span></p>

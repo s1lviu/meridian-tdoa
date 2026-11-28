@@ -160,6 +160,27 @@ export async function checkMapResults(browser, base, evidence, mobile) {
     await page.getByRole("heading", { name: "DATE-LINE" }).waitFor();
     assert.equal(await page.evaluate(() => map.getZoom() > 5 && state.selected.areas.every(a => map.getBounds().contains(L.latLngBounds(visibleRing(a))))), true);
     assert.equal((await overlaps(".focus-tag")).collision, false);
+
+    // An unconfirmed receiver can have both a long station name and a full sentence of evidence.
+    const detail = {
+      ...archive, id: "receiver-layout", estimate: null, hypotheses: [], pairs: [],
+      receivers: [
+        { ...archive.receivers[0], label: "0-30 MHz SDR, ZL2QF - Banch 87, New Zealand",
+          used: false, confirmed: false, reason: "Waveform not detected above the noise reference" },
+        { ...archive.receivers[1], label: "1,80-30 MHz KiwiSDR-F6ABJ-France | Pommier de Beaurepaire (38)",
+          used: false, confirmed: true },
+      ],
+    };
+    await page.route("**/api/emissions/receiver-layout", route => route.fulfill({ json: detail }));
+    await page.goto(base + "/?observation=receiver-layout");
+    await page.getByText("Receivers · 2", { exact: true }).click();
+    const rows = await page.locator("#inspector .rx-row").evaluateAll(rows => rows.map(row => {
+      const [, name, status] = row.children;
+      const n = name.getBoundingClientRect(), s = status.getBoundingClientRect();
+      return { fraction: n.width / row.clientWidth, below: s.top >= n.bottom, beside: s.left >= n.right };
+    }));
+    assert.ok(rows[0].fraction > 0.75 && rows[0].below, JSON.stringify(rows));
+    assert.ok(rows[1].beside && !rows[1].below, JSON.stringify(rows));
     assert.deepEqual(errors, []);
   } finally {
     await page.close();

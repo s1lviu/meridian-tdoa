@@ -216,7 +216,7 @@ try {
   ok("390 px layout: nothing wider than the screen, status line visible");
   for (const phone of [false, true]) {
     await checkMapResults(browser, base, evidence, phone);
-    ok((phone ? "390 px" : "desktop") + ": map renders before statistics, independent tracks, paged results, both ambiguous regions and date-line fit");
+    ok((phone ? "390 px" : "desktop") + ": early map results, independent tracks, paged results, ambiguous regions, date-line fit and readable receiver details");
   }
   assert.deepEqual(errors, []);
   ok("no page errors");
