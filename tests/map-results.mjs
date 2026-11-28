@@ -45,9 +45,15 @@ export async function checkMapResults(browser, base, evidence, mobile) {
     addTrack("TEST-62", 63, -119); addTrack("TEST-63", 31, -18);
     addTrack("WIDE", 30, -20, 10000);
     const emissions = [observation];
-    await page.route("**/api/emissions?**", route => route.fulfill({ json: {
-      emissions, unlocated: heard, monitoring: { segments: [...emissions, ...heard].map(e => ({ start_utc: e.start_utc })) },
-    } }));
+    const mapGate = Promise.withResolvers(), statsGate = Promise.withResolvers();
+    await page.route("**/api/map?**", async route => {
+      await mapGate.promise;
+      await route.fulfill({ json: { observations: [...emissions, ...heard], total: emissions.length + heard.length, live_enabled: true } });
+    });
+    await page.route("**/api/stats?**", async route => {
+      await statsGate.promise;
+      await route.fulfill({ status: 503, json: { error: "Statistics temporarily unavailable" } });
+    });
     await page.route("**/api/emissions/" + archive.id, route => route.fulfill({ json: observation }));
     await page.route("**/api/emissions/" + archive.id + "/evaluation", route => route.fulfill({ status: 404, json: {} }));
     await page.route("**/api/tracks?**", route => route.fulfill({ json: { tracks } }));
@@ -56,7 +62,17 @@ export async function checkMapResults(browser, base, evidence, mobile) {
       return route.fulfill({ json: { ...tracks.find(t => t.track.key === key), observations: [] } });
     });
     await page.goto(base);
+    await page.waitForFunction(() => Number(document.querySelector("#located-count").textContent) > 0, null, { timeout: 4000 });
+    assert.ok(await page.locator(".overview-marker").count() > 0);
+    mapGate.resolve();
     await page.waitForFunction(() => document.querySelector("#heard-count").textContent === "120");
+    assert.match(await page.locator("#status").innerText(), /121 observations/);
+    await page.locator("#search").fill("HEARD-119");
+    assert.equal(await page.locator("#heard-list button").count(), 1);
+    await page.locator("#search").fill("");
+    statsGate.resolve();
+    await page.waitForFunction(() => /unavailable/i.test(document.querySelector("#stats-body").textContent));
+    assert.match(await page.locator("#status").innerText(), /121 observations/);
     assert.equal(await page.locator("#ambiguous-count").textContent(), "1");
     assert.equal(await page.locator("#located-count").textContent(), String(tracks.length));
     assert.equal(await page.locator("#show-observations").isChecked(), false);

@@ -15,7 +15,7 @@ const ago = (t) => {
 const icons = () => window.lucide?.createIcons();
 const PROFILE = { ft8_v1: "FT8", dcf77_prn_v1: "DCF77", correlated_v1: "Unknown", mlat_v1: "Node", ncdxf_cw_v1: "IBP" };
 
-const state = { info: null, data: null, tracks: [], stats: [], statsStart: 0, selected: null, refreshing: false, pending: false };
+const state = { info: null, data: null, tracks: [], stats: null, statsStart: 0, selected: null };
 const map = L.map("map", { worldCopyJump: true, zoomSnap: 0.25, minZoom: 0, maxZoom: 14, zoomControl: false, zoomAnimation: !reducedMotion() });
 const openingZoom = Math.max(0, Math.min(2.5, Math.floor(4 * Math.log2(map.getSize().x / 256)) / 4));
 map.setView([22, 0], openingZoom);
@@ -138,7 +138,7 @@ function ellipse(center, major, minor, az) {
   return pts;
 }
 const polygon = (est) => est.polygon.map((p) => [p.lat, p.lon]);
-const label = (e) => e.identity?.callsign || (e.profile === "dcf77_prn_v1" ? "DCF77" : PROFILE[e.profile] ? `${PROFILE[e.profile]} ${freq(e.frequency_hz)}` : freq(e.frequency_hz));
+const label = (e) => e.callsign || e.identity?.callsign || (e.profile === "dcf77_prn_v1" ? "DCF77" : PROFILE[e.profile] ? `${PROFILE[e.profile]} ${freq(e.frequency_hz)}` : freq(e.frequency_hz));
 const trackName = (t) => t.callsign || (t.key === "ref:DCF77" ? "DCF77" : freq(t.frequency_hz));
 
 // Four-character Maidenhead cell computed only from the measured fix.
@@ -210,40 +210,96 @@ function measureMap(scope) {
   }));
 }
 
+let displayedScope = "", activeRefresh, refreshAgain = false, tracksReady = false;
+const mapErrors = new Set();
+function mapStatus() {
+  const data = state.data;
+  const observations = data ? `${data.truncated ? "Newest " : ""}${data.total} ${data.total === 1 ? "observation" : "observations"} in window` : "Loading observations…";
+  const parts = [mapErrors.has("observations") ? "Observations unavailable" : observations,
+    mapErrors.has("tracks") ? "Located emitters unavailable" : tracksReady ? `${state.tracks.length} located` : "Loading located emitters…"];
+  if (data?.live_enabled === false) parts.push("capture off on this server");
+  if (state.stream === "reconnecting") parts.push("live updates reconnecting…");
+  setStatus(parts.join(" · "), mapErrors.size || state.stream !== "open" ? "warn" : "ok");
+}
+
 async function refresh() {
-  if (state.refreshing) { state.pending = true; return; }
-  state.refreshing = true;
-  try {
-    const [start, end] = interval();
-    const band = $("band").value;
-    const profile = $("profile").value;
-    const scope = [band, profile, $("window").value].join("/");
-    const q = `mode=live&compact=true&start=${start}&end=${end}&band=${band}`;
-    loadMonitor();
-    const [data, tracks, stats] = await Promise.all([
-      api(`/api/emissions?${q}`),
-      api(`/api/tracks?since=${start}&band=${band}`),
-      api(`/api/stats?start=${start}&end=${end}`),
-    ]);
-    if (scope !== [$("band").value, $("profile").value, $("window").value].join("/")) { state.pending = true; return; }
-    state.data = data;
-    state.tracks = (tracks?.tracks || []).filter((t) => profile === "all" || t.track.profile === profile || (profile === "dcf77_prn_v1" && t.track.key === "ref:DCF77"));
-    recordArrivals(data, scope, profile);
+  const [start, end] = interval();
+  const band = $("band").value, profile = $("profile").value, hours = $("window").value;
+  const scope = [band, profile, hours].join("/");
+  if (activeRefresh && scope === displayedScope) { refreshAgain = true; return; }
+  if (scope !== displayedScope) {
+    activeRefresh?.abort();
+    refreshAgain = false;
+    displayedScope = scope;
+    state.data = null;
+    state.tracks = [];
+    tracksReady = false;
+    mapErrors.clear();
     if (!state.selected) { drawLists(profile); updateOverview(); }
-    state.stats = stats?.rows || [];
-    state.statsStart = Date.parse(start);
-    drawStats();
-    measureMap(scope);
-    const obs = data.monitoring?.segments?.length || 0;
-    const capture = state.info?.live_enabled === false ? " · capture off on this server" : "";
-    setStatus(`${obs} ${obs === 1 ? "observation" : "observations"} in window · ${state.tracks.length} located${capture}`, state.stream === "open" ? "ok" : "warn");
-  } catch (e) {
-    setStatus("API unavailable", "warn");
-    notify(e.message);
-  } finally {
-    state.refreshing = false;
-    if (state.pending) { state.pending = false; refresh(); }
   }
+  if (hours !== statsWindow.hours) {
+    statsWindow = { hours };
+    state.stats = null;
+    statsMessage = "Loading statistics…";
+    drawStats();
+  }
+  const request = new AbortController();
+  activeRefresh = request;
+  mapStatus();
+  loadMonitor();
+  async function read(part, path, apply) {
+    try {
+      const data = await api(path, { signal: request.signal });
+      if (request.signal.aborted) return;
+      apply(data);
+      mapErrors.delete(part);
+      if (!state.selected) { drawLists(profile); updateOverview(); }
+      if (part === "tracks") measureMap(scope);
+    } catch (e) {
+      if (request.signal.aborted) return;
+      mapErrors.add(part);
+      notify(e.message);
+    }
+    mapStatus();
+  }
+  await Promise.all([
+    read("observations", `/api/map?start=${start}&end=${end}&band=${band}`, data => {
+      state.data = data;
+      recordArrivals(data, scope, profile);
+    }),
+    read("tracks", `/api/tracks?since=${start}&band=${band}`, data => {
+      state.tracks = data.tracks.filter(t => profile === "all" || t.track.profile === profile || (profile === "dcf77_prn_v1" && t.track.key === "ref:DCF77"));
+      tracksReady = true;
+    }),
+  ]);
+  if (request.signal.aborted) return;
+  activeRefresh = null;
+  loadStats({ start, end, window: statsWindow });
+  if (refreshAgain) { refreshAgain = false; refresh(); }
+}
+
+let statsWindow = {}, nextStats, statsLoading = false, statsMessage = "Loading statistics…";
+async function loadStats(query) {
+  nextStats = query;
+  if (statsLoading) return;
+  statsLoading = true;
+  try {
+    while (nextStats) {
+      const { start, end, window } = nextStats;
+      nextStats = null;
+      try {
+        const data = await api(`/api/stats?start=${start}&end=${end}`);
+        if (window !== statsWindow) continue;
+        state.stats = data.rows;
+        state.statsStart = Date.parse(start);
+      } catch {
+        if (window !== statsWindow) continue;
+        state.stats = null;
+        statsMessage = "Statistics unavailable.";
+      }
+      drawStats();
+    }
+  } finally { statsLoading = false; }
 }
 
 const pct = (x) => x == null ? "—" : fmt(100 * x) + "%";
@@ -256,6 +312,10 @@ function drawStats() {
   const rows = state.stats;
   const body = $("stats-body");
   body.innerHTML = "";
+  if (rows === null) {
+    body.innerHTML = `<tr><td colspan="9" class="note">${esc(statsMessage)}</td></tr>`;
+    return;
+  }
   const oldest = Date.now() - paintHistoryMs;
   const samples = [];
   for (const [id, sample] of paintSamples) {
@@ -313,7 +373,9 @@ $("network-open").onclick = async () => {
     modal("Receiver health", `<p>Fair use: ${fmt(h.policy.daily_minutes)} min per receiver per 24 h, ≥${h.policy.min_gap_s} s between connections. ${blocked.length} of ${h.receivers.length} receivers are currently blocked (refusals, failures).</p><div class="table-scroll"><table class="stats"><thead><tr><th>Receiver</th><th>OK</th><th>Failed</th><th>Min/24 h</th><th>State</th><th>Last reason</th></tr></thead><tbody>${rows}</tbody></table></div>`);
   } catch (e) { notify(e.message); }
 };
-$("capture-open").onclick = () => {
+$("capture-open").onclick = async () => {
+  try { state.info ??= await api("/api/info"); }
+  catch (e) { notify(e.message); return; }
   const targets = (state.info?.targets || []).map((t) => `<option value="${esc(t.id)}">${esc(t.id)} · ${freq(t.frequency_hz)}</option>`).join("");
   modal("Request a capture", `<p>Captures use only receivers whose operators publish external access, within the fair-use budget.</p>
     <label>Target<select id="capture-target">${targets}</select></label>
@@ -336,8 +398,8 @@ $("capture-open").onclick = () => {
 function stream() {
   if (!window.EventSource) return;
   const es = new EventSource("/api/stream");
-  es.onopen = () => { state.stream = "open"; };
-  es.onerror = () => { resetPaintWindow(); state.stream = "reconnecting"; setStatus("Live updates reconnecting…", "warn"); };
+  es.onopen = () => { state.stream = "open"; mapStatus(); };
+  es.onerror = () => { resetPaintWindow(); state.stream = "reconnecting"; mapStatus(); };
   let timer;
   es.addEventListener("change", () => {
     clearTimeout(timer);
@@ -346,10 +408,9 @@ function stream() {
 }
 
 // The map shows live data only: observations from our own captures and nodes, never archives.
-async function boot() {
+function boot() {
   icons();
   try {
-    state.info = await api("/api/info");
     const params = new URLSearchParams(location.search);
     stream();
     resetPaintWindow();

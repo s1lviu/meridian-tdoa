@@ -152,6 +152,15 @@ try {
   }
   await sendBeacon("beacon-42");
   await page.waitForFunction(() => document.querySelectorAll("#track-list li").length > 0, null, { timeout: 15000 });
+  const bounds = new URLSearchParams({ start: new Date(Date.now() - 60000).toISOString(), end: new Date(Date.now() + 60000).toISOString(), band: "vhf" });
+  const overview = await (await fetch(base + "/api/map?" + bounds)).json();
+  assert.ok(overview.total >= 1);
+  const fix = overview.observations.find(row => row.estimate);
+  assert.ok(fix && fix.confirmed_count >= 4);
+  assert.equal(overview.truncated, false);
+  assert.equal(overview.live_enabled, false);
+  assert.equal(fix.pairs, undefined);
+  assert.ok((await (await fetch(base + "/api/emissions/" + fix.id)).json()).pairs.length > 0);
   await page.waitForFunction(() => /s \(1\)/.test(document.querySelector(".paint-delay")?.textContent || ""));
   ok("foreground live map measures RF-to-display latency from the hardware timestamp");
   await page.locator("#track-list li button").first().click();
@@ -207,7 +216,7 @@ try {
   ok("390 px layout: nothing wider than the screen, status line visible");
   for (const phone of [false, true]) {
     await checkMapResults(browser, base, evidence, phone);
-    ok((phone ? "390 px" : "desktop") + ": paged results, grouped labels, focus and motion, both ambiguous regions, optional globe and date-line fit");
+    ok((phone ? "390 px" : "desktop") + ": map renders before statistics, independent tracks, paged results, both ambiguous regions and date-line fit");
   }
   assert.deepEqual(errors, []);
   ok("no page errors");

@@ -177,18 +177,57 @@ fn internal(e: impl std::fmt::Display) -> Error {
     Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 /// Every observation matching the non-geographic filters, newest first.
-fn select(app: &App, s: &Selection) -> Result<Vec<Emission>, Error> {
-    app.db
-        .emissions(&db::Query {
-            mode: s.mode.clone(),
-            fault: s.fault,
-            low_hz: s.low,
-            high_hz: s.high,
-            start_ms: s.start.timestamp_millis(),
-            end_ms: s.end.timestamp_millis(),
+impl Selection {
+    fn database_query(&self) -> db::Query {
+        db::Query {
+            mode: self.mode.clone(),
+            fault: self.fault,
+            low_hz: self.low,
+            high_hz: self.high,
+            start_ms: self.start.timestamp_millis(),
+            end_ms: self.end.timestamp_millis(),
             limit: 50_000,
-        })
-        .map_err(internal)
+        }
+    }
+}
+
+fn select(app: &App, s: &Selection) -> Result<Vec<Emission>, Error> {
+    app.db.emissions(&s.database_query()).map_err(internal)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MapQuery {
+    start: String,
+    end: String,
+    band: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct MapResponse {
+    #[serde(flatten)]
+    window: db::MapWindow,
+    live_enabled: bool,
+}
+
+async fn map_overview(State(app): State<App>, Query(q): Query<MapQuery>) -> Api<MapResponse> {
+    let query = selection(Filters {
+        start: Some(q.start),
+        end: Some(q.end),
+        band: q.band,
+        mode: Some("live".into()),
+        ..Default::default()
+    })?
+    .database_query();
+    let db = app.db.clone();
+    let window = tokio::task::spawn_blocking(move || db.map_window(&query))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(MapResponse {
+        window,
+        live_enabled: app.config.live_enabled,
+    }))
 }
 // Observations arrive newest first. Earlier contours are reusable only for fixed reference beacons.
 fn latest_signals<'a>(selected: &[&'a Emission]) -> Vec<(&'a Emission, Option<&'a Emission>)> {
@@ -1860,6 +1899,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ready", get(ready))
         .route("/api/sources", get(source_directory))
         .route("/api/directory/refresh", post(update_directory))
+        .route("/api/map", get(map_overview))
         .route("/api/emissions", get(emissions))
         .route("/api/emissions/{id}", get(detail))
         .route("/api/emissions/{id}/evaluation", get(evaluate_observation))

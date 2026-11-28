@@ -9,7 +9,7 @@ function highlight(element) {
   if (!reducedMotion()) element.animate([{ opacity: 0.45 }, { opacity: 1 }], { duration: 180, easing: "ease-out" });
 }
 function recordArrivals(data, scope, profile) {
-  const ids = new Set([...(data.emissions || []), ...(data.unlocated || [])]
+  const ids = new Set(data.observations
     .filter(e => profile === "all" || e.profile === profile).map(e => e.id));
   const before = newIds.size;
   if (state.selected && scope === previousScope) {
@@ -151,7 +151,7 @@ async function selectObservation(id) {
   try {
     const e = await api("/api/emissions/" + encodeURIComponent(id));
     if (request !== inspectionRequest) return;
-    const summary = state.data?.emissions.find(o => o.id === id);
+    const summary = state.data?.observations.find(o => o.id === id);
     const areas = observationAreas(e, summary?.profile);
     const selection = { observation: id, title: e.identity?.callsign || e.title, areas, receivers: e.receivers };
     const ests = e.estimate ? [e.estimate] : e.hypotheses || [];
