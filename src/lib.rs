@@ -5,6 +5,7 @@ pub mod channel;
 pub mod db;
 pub mod directory;
 pub mod dsp;
+pub mod evaluation;
 pub mod ft8;
 pub mod ft8_tdoa;
 pub mod geo;

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use meridian_tdoa::{
     bands, capture,
     db::{self, Db},
-    directory, ft8_tdoa, geo, ibp,
+    directory, evaluation, ft8_tdoa, geo, ibp,
     model::*,
     pipeline, protocol, retention, store,
 };
@@ -24,7 +24,6 @@ use std::{
     },
 };
 use tower_http::services::ServeDir;
-mod evaluation;
 mod monitor;
 
 #[derive(Clone)]
@@ -1859,12 +1858,22 @@ async fn main() -> anyhow::Result<()> {
     });
     let retention_app = app.clone();
     tokio::spawn(async move {
+        let day = std::time::Duration::from_secs(24 * 3600);
+        let mut last_optimized = std::time::Instant::now();
         loop {
             if retention_app.stopping.load(Ordering::SeqCst) {
                 break;
             }
             let policy = retention_app.config.retention.clone();
             let db = retention_app.db.clone();
+            if last_optimized.elapsed() >= day {
+                let writer = db.clone();
+                match tokio::task::spawn_blocking(move || writer.optimize()).await {
+                    Ok(Ok(())) => last_optimized = std::time::Instant::now(),
+                    Ok(Err(e)) => eprintln!("SQLite optimization failed: {e}"),
+                    Err(e) => eprintln!("SQLite optimization worker failed: {e}"),
+                }
+            }
             let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let iq = retention::sweep(Path::new("data/captures"), &policy, Utc::now())?;
                 let rows = db.prune(&policy, Utc::now().timestamp_millis())?;
