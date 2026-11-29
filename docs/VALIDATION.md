@@ -111,6 +111,17 @@ hcab14/TDoA, 13 August 2020, DCF77 at HB9ODP, JO51xl and pa0rdt. Pair delays −
 
 Pair delays are reduced by least squares to n−1 independent differences whose covariance combines pair noise (scaled up when cycles do not close) with a per-receiver timing term; the position fit uses this generalized covariance on the WGS84 ellipsoid and is scaled up (never down) by its own χ²/(n−3). The 95% region is the Δχ² = 5.991 contour; a local east/north covariance feeds the emitter registry, which fuses fixes by covariance intersection so that errors shared between fixes of one station (ionosphere, antennas) are never assumed to average out.
 
+## Statistics response time on the production server
+
+On 28 November 2026 we timed five complete HTTP responses from `/api/stats` over loopback before and after storing the per-observation statistics in SQLite. Each interval produced byte-identical responses across both releases.
+
+| Fixed UTC interval | Observations | Median before | Median after |
+|---|---:|---:|---:|
+| 12:30:47.488–18:31:47.488 (map window, including its extra minute) | 16,553 | 3,868.317 ms | 32.872 ms |
+| 12:30:47.488–18:30:47.488 (exactly six hours) | 16,485 | 3,886.933 ms | 40.711 ms |
+
+The public HTTPS endpoint returned the same map-window response in 518.939 ms in a single request from the audit client. [Individual timings, response hashes and database checks](../evidence/stats-performance-2026-11-28.json)
+
 ## Not established
 
 - Absolute accuracy for the anonymous 648 kHz emissions. Both have a measured region and no independently established source identity.

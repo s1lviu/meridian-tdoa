@@ -1,17 +1,31 @@
 //! Durable single-writer store for observations and jobs (SQLite, WAL, synchronous=FULL).
 //! Replaces the per-file JSON archive that was loaded entirely into memory at startup.
-use crate::model::Emission;
+use crate::{
+    evaluation::ObservationStats,
+    model::{Emission, Estimate},
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
 };
 
-pub struct Db(Mutex<Connection>);
+pub struct Db {
+    connection: Mutex<Connection>,
+    stats_reader: Option<Mutex<Connection>>,
+}
+
+#[derive(Serialize)]
+pub struct MapWindow {
+    pub observations: Vec<Box<RawValue>>,
+    pub total: usize,
+    pub truncated: bool,
+}
 
 #[derive(Default)]
 pub struct Reception {
@@ -39,6 +53,49 @@ pub fn millis(rfc3339: &str) -> Option<i64> {
 
 fn profile(e: &Emission) -> Option<&str> {
     e.reference.as_ref().map(|r| r.profile.as_str())
+}
+
+fn map_region(est: &Estimate, grid: bool) -> Value {
+    if grid && let Some(first) = est.polygon.first() {
+        // Keep the actual extremal longitudes on the branch around the measured centre.
+        let offset = |lon: f64| (lon - est.center.lon + 540.).rem_euclid(360.);
+        let (mut south, mut west, mut north, mut east) =
+            (first.lat, first.lon, first.lat, first.lon);
+        for p in &est.polygon {
+            south = south.min(p.lat);
+            north = north.max(p.lat);
+            if offset(p.lon) < offset(west) {
+                west = p.lon;
+            }
+            if offset(p.lon) > offset(east) {
+                east = p.lon;
+            }
+        }
+        return json!({"center": est.center, "bounds": [south, west, north, east]});
+    }
+    json!({"center": est.center, "polygon": est.polygon})
+}
+
+fn map_summary(e: &Emission) -> Result<Option<String>> {
+    if e.estimate.is_none() && e.hypotheses.is_empty() && e.status != "undetermined" {
+        return Ok(None);
+    }
+    let call = e.identity.as_ref().map(|i| i.callsign.as_str());
+    let profile = profile(e);
+    let grid = profile == Some("ft8_v1")
+        || (profile == Some("mlat_v1") && call.is_some_and(|c| !c.is_empty()));
+    let mut row = json!({"id":e.id, "callsign":call, "frequency_hz":e.frequency_hz, "start_utc":e.start_utc,
+        "profile":profile, "confirmed_count":e.receivers.iter().filter(|r|r.confirmed).count()});
+    if let Some(est) = &e.estimate {
+        row["estimate"] = map_region(est, grid);
+    } else if !e.hypotheses.is_empty() {
+        row["hypotheses"] = e
+            .hypotheses
+            .iter()
+            .map(|est| map_region(est, grid))
+            .collect();
+    }
+    Ok(Some(serde_json::to_string(&row)?))
 }
 
 /// Upgrade a historical reported position from its recorded receiver pairs. The
@@ -108,6 +165,19 @@ impl Db {
                 body TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS emissions_time ON emissions(mode, fault, start_ms);
              CREATE INDEX IF NOT EXISTS emissions_dataset ON emissions(dataset_id);
+             CREATE INDEX IF NOT EXISTS emissions_expiry ON emissions(mode, end_ms);
+             CREATE TABLE IF NOT EXISTS map_observations (
+                id TEXT PRIMARY KEY REFERENCES emissions(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL, fault INTEGER NOT NULL, start_ms INTEGER NOT NULL,
+                end_ms INTEGER NOT NULL, frequency_hz REAL NOT NULL, summary TEXT);
+             CREATE INDEX IF NOT EXISTS map_window_time ON map_observations(mode,fault,start_ms DESC,id);
+             CREATE TABLE IF NOT EXISTS observation_stats (
+                id TEXT PRIMARY KEY REFERENCES emissions(id) ON DELETE CASCADE,
+                start_ms INTEGER NOT NULL, start_utc TEXT NOT NULL, profile TEXT NOT NULL,
+                band TEXT NOT NULL, callsign TEXT, heard INTEGER NOT NULL, timed INTEGER NOT NULL,
+                located INTEGER NOT NULL, error_km REAL, inside95 INTEGER NOT NULL,
+                inside68 INTEGER, latency_ms INTEGER);
+             CREATE INDEX IF NOT EXISTS observation_stats_start ON observation_stats(start_ms);
              CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY,
                 started_ms INTEGER,
@@ -152,9 +222,122 @@ impl Db {
              CREATE INDEX IF NOT EXISTS track_inputs_key ON track_inputs(key);
              CREATE TABLE IF NOT EXISTS fix_publications (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL);",
         )?;
-        let db = Db(Mutex::new(conn));
+        let stats_reader = if conn.path().is_some_and(|name| !name.is_empty()) {
+            Some(Mutex::new(Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?))
+        } else {
+            None
+        };
+        let db = Db {
+            connection: Mutex::new(conn),
+            stats_reader,
+        };
         db.migrate_tracks()?;
+        db.backfill_summaries()?;
+        // A new connection has no query history. Consider all tables after the migrations.
+        db.connection
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA optimize=0x10002")?;
         Ok(db)
+    }
+
+    pub fn optimize(&self) -> Result<()> {
+        Ok(self
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA optimize")?)
+    }
+
+    fn save_map_row(tx: &rusqlite::Transaction, e: &Emission, start: i64, end: i64) -> Result<()> {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO map_observations
+            (id,mode,fault,start_ms,end_ms,frequency_hz,summary) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        )?
+        .execute(params![
+            e.id,
+            e.mode,
+            e.fault_injected,
+            start,
+            end,
+            e.frequency_hz,
+            map_summary(e)?
+        ])?;
+        Ok(())
+    }
+
+    fn save_stats_row(tx: &rusqlite::Transaction, e: &Emission, start: i64) -> Result<()> {
+        if e.mode != "live" || e.fault_injected {
+            return Ok(());
+        }
+        // Only a published fix with absolute RF time can supply a latency.
+        let latency_ms = if e.estimate.is_some() && e.has_rf_utc() {
+            tx.prepare_cached("SELECT at_ms-?2 FROM fix_publications WHERE id=?1 AND at_ms>=?2")?
+                .query_row(params![e.id, start], |r| r.get(0))
+                .optional()?
+        } else {
+            None
+        };
+        let s = ObservationStats::from_emission(e, latency_ms);
+        let mut insert = tx.prepare_cached(
+            "INSERT OR REPLACE INTO observation_stats
+             (id,start_ms,start_utc,profile,band,callsign,heard,timed,located,error_km,inside95,inside68,latency_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+        )?;
+        insert.execute(params![
+            e.id,
+            start,
+            s.start_utc,
+            s.profile,
+            s.band,
+            s.callsign,
+            s.heard,
+            s.timed,
+            s.located,
+            s.error_km,
+            s.inside95,
+            s.inside68,
+            s.latency_ms
+        ])?;
+        Ok(())
+    }
+
+    fn backfill_summaries(&self) -> Result<()> {
+        let mut conn = self.connection.lock().unwrap();
+        let mut after = i64::MIN;
+        loop {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let missing = tx
+                .prepare_cached(
+                    "SELECT e.rowid, m.id IS NULL, s.id IS NULL
+                     FROM emissions e LEFT JOIN map_observations m ON m.id=e.id
+                     LEFT JOIN observation_stats s ON s.id=e.id
+                     WHERE e.rowid>?1 AND (m.id IS NULL OR (e.mode='live' AND e.fault=0 AND s.id IS NULL))
+                     ORDER BY e.rowid LIMIT 128",
+                )?
+                .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+            for (id, need_map, need_stats) in missing {
+                let (body, start, end): (String, i64, i64) = tx
+                    .prepare_cached("SELECT body,start_ms,end_ms FROM emissions WHERE rowid=?1")?
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                let e = serde_json::from_str(&body)?;
+                if need_map {
+                    Self::save_map_row(&tx, &e, start, end)?;
+                }
+                if need_stats {
+                    Self::save_stats_row(&tx, &e, start)?;
+                }
+                after = id;
+            }
+            tx.commit()?;
+        }
     }
 
     fn insert(tx: &rusqlite::Transaction, e: &Emission) -> Result<()> {
@@ -179,7 +362,8 @@ impl Db {
                 serde_json::to_string(e)?
             ],
         )?;
-        Ok(())
+        Self::save_map_row(tx, e, start, end)?;
+        Self::save_stats_row(tx, e, start)
     }
 
     pub fn put_emissions(&self, es: &[Emission]) -> Result<()> {
@@ -205,7 +389,7 @@ impl Db {
         es: &[Emission],
         publish: bool,
     ) -> Result<usize> {
-        let mut conn = self.0.lock().unwrap();
+        let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction()?;
         let mut written = 0;
         let mut rebuild = BTreeSet::new();
@@ -236,15 +420,15 @@ impl Db {
             {
                 rebuild.insert(key);
             }
-            Self::insert(&tx, e)?;
-            if let Some(key) = Self::index_track(&tx, e)? {
-                append.entry(key).or_default().push(e);
-            }
             if publish && e.mode == "live" && !e.fault_injected && e.estimate.is_some() {
                 tx.execute(
                     "INSERT OR IGNORE INTO fix_publications VALUES (?1,?2)",
                     params![e.id, now],
                 )?;
+            }
+            Self::insert(&tx, e)?;
+            if let Some(key) = Self::index_track(&tx, e)? {
+                append.entry(key).or_default().push(e);
             }
         }
         for (key, mut batch) in append {
@@ -287,7 +471,7 @@ impl Db {
     }
 
     pub fn emission(&self, id: &str) -> Result<Option<Emission>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let body: Option<String> = conn
             .query_row("SELECT body FROM emissions WHERE id=?1", [id], |r| r.get(0))
             .optional()?;
@@ -297,7 +481,7 @@ impl Db {
 
     /// Newest first.
     pub fn emissions(&self, q: &Query) -> Result<Vec<Emission>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT body FROM emissions
              WHERE mode=?1 AND fault=?2 AND frequency_hz>=?3 AND frequency_hz<?4
@@ -319,8 +503,40 @@ impl Db {
         rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
     }
 
+    pub fn map_window(&self, q: &Query) -> Result<MapWindow> {
+        let conn = self.connection.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT summary FROM map_observations
+            WHERE mode=?1 AND fault=?2 AND frequency_hz>=?3 AND frequency_hz<?4 AND start_ms<?6 AND end_ms>?5
+            ORDER BY start_ms DESC,id LIMIT ?7")?;
+        let mut rows = stmt.query(params![
+            q.mode,
+            q.fault,
+            q.low_hz,
+            q.high_hz,
+            q.start_ms,
+            q.end_ms,
+            i64::try_from(q.limit.saturating_add(1)).unwrap_or(i64::MAX)
+        ])?;
+        let mut window = MapWindow {
+            observations: Vec::new(),
+            total: 0,
+            truncated: false,
+        };
+        while let Some(row) = rows.next()? {
+            if window.total == q.limit {
+                window.truncated = true;
+                break;
+            }
+            window.total += 1;
+            if let Some(summary) = row.get::<_, Option<String>>(0)? {
+                window.observations.push(RawValue::from_string(summary)?);
+            }
+        }
+        Ok(window)
+    }
+
     pub fn track(&self, key: &str) -> Result<Option<crate::tracks::Track>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let body: Option<String> = conn
             .query_row("SELECT body FROM tracks WHERE key=?1", [key], |r| r.get(0))
             .optional()?;
@@ -335,7 +551,7 @@ impl Db {
         low: f64,
         high: f64,
     ) -> Result<Vec<crate::tracks::Track>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT body FROM tracks WHERE last_ms>=?1 AND json_extract(body,'$.frequency_hz')>=?2
             AND json_extract(body,'$.frequency_hz')<?3 ORDER BY last_ms DESC,key",
@@ -393,7 +609,7 @@ impl Db {
     }
 
     fn migrate_tracks(&self) -> Result<()> {
-        let mut conn = self.0.lock().unwrap();
+        let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if tx
             .prepare("SELECT 1 FROM meta WHERE key='track_inputs_v2'")?
@@ -425,15 +641,52 @@ impl Db {
         Ok(tx.commit()?)
     }
 
-    /// Stream a full UTC interval to the statistics calculation without loading its IQ evidence
-    /// into one large vector or silently dropping older observations at a result-count limit.
+    fn historical_reader(&self) -> MutexGuard<'_, Connection> {
+        self.stats_reader
+            .as_ref()
+            .unwrap_or(&self.connection)
+            .lock()
+            .unwrap()
+    }
+
+    pub(crate) fn visit_stats(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        mut visit: impl FnMut(ObservationStats),
+    ) -> Result<()> {
+        let conn = self.historical_reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT profile,band,start_utc,callsign,heard,timed,located,error_km,inside95,inside68,latency_ms
+             FROM observation_stats WHERE start_ms>=?1 AND start_ms<?2",
+        )?;
+        let mut rows = stmt.query([start_ms, end_ms])?;
+        while let Some(r) = rows.next()? {
+            visit(ObservationStats {
+                profile: r.get(0)?,
+                band: r.get(1)?,
+                start_utc: r.get(2)?,
+                callsign: r.get(3)?,
+                heard: r.get(4)?,
+                timed: r.get(5)?,
+                located: r.get(6)?,
+                error_km: r.get(7)?,
+                inside95: r.get(8)?,
+                inside68: r.get(9)?,
+                latency_ms: r.get(10)?,
+            });
+        }
+        Ok(())
+    }
+
+    /// Stream full live observations and their first publication times for a UTC interval.
     pub fn visit_live(
         &self,
         start_ms: i64,
         end_ms: i64,
         mut visit: impl FnMut(Emission, Option<i64>),
     ) -> Result<()> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.historical_reader();
         let mut stmt = conn.prepare_cached(
             "SELECT body, at_ms FROM emissions LEFT JOIN fix_publications USING(id)
             WHERE mode='live' AND fault=0 AND start_ms>=?1 AND start_ms<?2",
@@ -449,21 +702,21 @@ impl Db {
     }
 
     pub fn has_dataset(&self, dataset_id: &str) -> Result<bool> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         Ok(conn
             .prepare_cached("SELECT 1 FROM emissions WHERE dataset_id=?1 LIMIT 1")?
             .exists([dataset_id])?)
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         Ok(conn
             .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
             .optional()?)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO meta (key,value) VALUES (?1,?2)",
             [key, value],
@@ -473,7 +726,7 @@ impl Db {
 
     /// Change marker for push notifications: (newest live start, live rows, newest track update).
     pub fn change_marker(&self) -> Result<(Option<i64>, i64, Option<i64>, i64)> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let (a, n): (Option<i64>, i64) = conn.query_row(
             "SELECT MAX(start_ms), COUNT(*) FROM emissions WHERE mode='live' AND fault=0",
             [],
@@ -485,7 +738,7 @@ impl Db {
     }
 
     pub fn latest_live_start(&self) -> Result<Option<i64>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         Ok(conn.query_row(
             "SELECT MAX(start_ms) FROM emissions WHERE mode='live' AND fault=0",
             [],
@@ -496,7 +749,7 @@ impl Db {
     /// Record one receiver's capture outcome. Failures back off exponentially from 10 min
     /// (capped at 24 h); an explicit refusal can impose a longer block (e.g. a per-IP time limit).
     pub fn record_receiver(&self, o: &crate::capture::ReceiverOutcome, now_ms: i64) -> Result<()> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO receiver_health (id) VALUES (?1)",
             [&o.id],
@@ -537,7 +790,7 @@ impl Db {
         policy: &crate::model::ReceiverPolicy,
         planned_s: f64,
     ) -> Result<std::collections::HashSet<String>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let mut out = std::collections::HashSet::new();
         let mut stmt = conn.prepare("SELECT id FROM receiver_health WHERE blocked_until_ms>?1")?;
         for id in stmt.query_map([now_ms], |r| r.get::<_, String>(0))? {
@@ -584,7 +837,7 @@ impl Db {
         counts: &[(String, usize)],
         strength: &std::collections::HashMap<&str, f64>,
     ) -> Result<()> {
-        let mut conn = self.0.lock().unwrap();
+        let mut conn = self.connection.lock().unwrap();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM receiver_listens WHERE dataset=?1", [&m.id])?;
         for (id, n) in counts {
@@ -605,7 +858,7 @@ impl Db {
 
     /// Receivers that heard nothing on channel `band` in at least two captures of the last six hours.
     pub fn reception(&self, band: &str, now_ms: i64) -> Result<Reception> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let mut stmt = conn.prepare(
             "WITH recent AS (SELECT id, heard, snr_db FROM receiver_listens WHERE band=?1 AND at_ms BETWEEN ?2 AND ?3),
              all_listens AS (SELECT * FROM recent UNION ALL SELECT id,decodes,NULL FROM receiver_decodes
@@ -626,7 +879,7 @@ impl Db {
     }
 
     pub fn receiver_health(&self) -> Result<Vec<Value>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT h.id, h.ok, h.failed, h.fails_in_row, h.last_ok_ms, h.last_fail_ms, h.last_reason, h.blocked_until_ms,
                     (SELECT COALESCE(SUM(seconds),0) FROM receiver_usage u WHERE u.id=h.id AND u.start_ms>?1)
@@ -642,7 +895,7 @@ impl Db {
     }
 
     pub fn put_job(&self, id: &str, job: &Value) -> Result<()> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO jobs (id,started_ms,updated_ms,status,monitor_target,body)
              VALUES (?1,?2,?3,?4,?5,?6)",
@@ -659,7 +912,7 @@ impl Db {
     }
 
     pub fn job(&self, id: &str) -> Result<Option<Value>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let body: Option<String> = conn
             .query_row("SELECT body FROM jobs WHERE id=?1", [id], |r| r.get(0))
             .optional()?;
@@ -669,7 +922,7 @@ impl Db {
 
     /// Jobs started in [start_ms, end_ms), newest first.
     pub fn jobs_between(&self, start_ms: i64, end_ms: i64) -> Result<Vec<Value>> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let mut stmt = conn.prepare_cached(
             "SELECT body FROM jobs WHERE started_ms>=?1 AND started_ms<?2 ORDER BY started_ms DESC",
         )?;
@@ -679,7 +932,7 @@ impl Db {
 
     /// Latest scheduled job and the number of scheduled jobs per monitor target.
     pub fn monitor_history(&self) -> Result<(Option<(String, String)>, Vec<(String, usize)>)> {
-        let conn = self.0.lock().unwrap();
+        let conn = self.connection.lock().unwrap();
         let latest = conn
             .query_row(
                 "SELECT monitor_target, id FROM jobs WHERE monitor_target IS NOT NULL
@@ -700,7 +953,7 @@ impl Db {
     /// Unfinished jobs from a previous process become `interrupted`; there is no automatic retry.
     pub fn interrupt_running(&self) -> Result<usize> {
         let ids: Vec<(String, String)> = {
-            let conn = self.0.lock().unwrap();
+            let conn = self.connection.lock().unwrap();
             let mut stmt = conn.prepare("SELECT id, body FROM jobs WHERE status='running'")?;
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<rusqlite::Result<_>>()?
@@ -721,7 +974,7 @@ impl Db {
     /// Delete expired rows. Negative results (nothing detected in the sampled channel) expire sooner.
     pub fn prune(&self, policy: &crate::retention::Policy, now_ms: i64) -> Result<(usize, usize)> {
         let day = 86_400_000f64;
-        let mut guard = self.0.lock().unwrap();
+        let mut guard = self.connection.lock().unwrap();
         let conn = guard.transaction()?;
         let mut removed = 0;
         if policy.result_days > 0. {
@@ -814,6 +1067,195 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn grid_summary_preserves_each_region_across_the_date_line() {
+        use crate::model::Point;
+        let mut e: Emission =
+            serde_json::from_str(include_str!("../evidence/replay-result.json")).unwrap();
+        e.reference = serde_json::from_value(json!({"profile":"ft8_v1"})).unwrap();
+        let est = &mut e.hypotheses[0];
+        est.center = Point { lat: 5., lon: 179. };
+        est.polygon = vec![
+            Point {
+                lat: 2.,
+                lon: -179.,
+            },
+            Point { lat: 3., lon: 178. },
+            Point { lat: 7., lon: 179. },
+        ];
+        let row: Value = serde_json::from_str(&map_summary(&e).unwrap().unwrap()).unwrap();
+        assert_eq!(row["hypotheses"].as_array().unwrap().len(), 2);
+        assert_eq!(row["hypotheses"][0]["bounds"], json!([2., 178., 7., -179.]));
+        assert!(row.get("estimate").is_none());
+        assert!(row["hypotheses"][0].get("polygon").is_none());
+    }
+
+    #[test]
+    fn map_rows_survive_upgrade_and_follow_atomic_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.sqlite");
+        let mut e: Emission =
+            serde_json::from_str(include_str!("../evidence/replay-result.json")).unwrap();
+        e.mode = "live".into();
+        let q = Query {
+            mode: "live".into(),
+            fault: false,
+            low_hz: 0.,
+            high_hz: 6e9,
+            start_ms: 0,
+            end_ms: i64::MAX,
+            limit: 10,
+        };
+        let db = Db::open(&path).unwrap();
+        db.put_emissions(std::slice::from_ref(&e)).unwrap();
+        // A deployment from before the map summaries has only the evidence rows.
+        db.connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE IF EXISTS map_observations")
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        let read = |db: &Db| serde_json::to_value(db.map_window(&q).unwrap()).unwrap();
+        let window = read(&db);
+        assert_eq!(window["total"], 1);
+        let row = &window["observations"][0];
+        assert_eq!(row["id"], e.id);
+        assert_eq!(row["hypotheses"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            row["hypotheses"][0]["polygon"],
+            serde_json::to_value(&e.hypotheses[0].polygon).unwrap()
+        );
+        assert!(row.get("pairs").is_none());
+        // A different visitor can load this map while a statistics read is still open.
+        std::thread::scope(|scope| {
+            let (started, reading) = std::sync::mpsc::channel();
+            let (painted, wait) = std::sync::mpsc::channel();
+            let db = &db;
+            scope.spawn(move || {
+                db.visit_stats(0, i64::MAX, |_| {
+                    started.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                })
+                .unwrap()
+            });
+            reading
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(db.map_window(&q).unwrap().total, 1);
+            painted.send(()).unwrap();
+        });
+        let mut silent = e.clone();
+        silent.id = "silent".into();
+        silent.hypotheses.clear();
+        silent.status = "no_detection".into();
+        e.hypotheses.clear();
+        db.replace_dataset(&e.dataset_id, &[e.clone(), silent])
+            .unwrap();
+        let window = read(&db);
+        assert_eq!(window["total"], 2);
+        assert_eq!(window["observations"].as_array().unwrap().len(), 1);
+        assert!(
+            window["observations"][0]["hypotheses"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        );
+        let limited = db
+            .map_window(&Query {
+                limit: 1,
+                ..q.clone()
+            })
+            .unwrap();
+        assert!(limited.truncated);
+        db.replace_dataset(&e.dataset_id, &[]).unwrap();
+        assert_eq!(read(&db)["total"], 0);
+    }
+
+    #[test]
+    fn stats_survive_upgrade_replacement_and_retention_without_reading_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stats.sqlite");
+        let db = Db::open(&path).unwrap();
+        let mut e: Emission =
+            serde_json::from_str(include_str!("../evidence/replay-result.json")).unwrap();
+        e.mode = "live".into();
+        e.reference = serde_json::from_value(json!({"profile":crate::protocol::PROFILE})).unwrap();
+        e.estimate = Some(e.hypotheses.remove(0));
+        e.hypotheses.clear();
+        let mut quiet = e.clone();
+        quiet.id = "quiet".into();
+        quiet.detected = false;
+        quiet.estimate = None;
+        quiet.identity = None;
+        quiet.receivers.clear();
+        let mut replay = e.clone();
+        replay.id = "replay".into();
+        replay.mode = "replay".into();
+        let mut fault = e.clone();
+        fault.id = "fault".into();
+        fault.fault_injected = true;
+        db.put_emissions(&[e.clone(), quiet, replay, fault])
+            .unwrap();
+        let start = e.start_utc.parse::<DateTime<Utc>>().unwrap();
+        let end = start + chrono::Duration::hours(1);
+        let summary = |db: &Db| crate::evaluation::summary(db, start, end).unwrap();
+        let expected = summary(&db);
+        assert_eq!(expected.len(), 1);
+        let row = &expected[0];
+        assert_eq!(row["observations"], 2);
+        for key in [
+            "heard",
+            "timed_two_plus",
+            "located",
+            "distinct_identities",
+            "evaluated",
+            "ellipse_68_evaluated",
+            "publication_latency_count",
+        ] {
+            assert_eq!(row[key], 1, "{key}");
+        }
+        assert_eq!(
+            row["median_error_km"],
+            crate::evaluation::report(&e).unwrap()["solutions"][0]["error_km"]
+        );
+        assert_eq!(row["median_error_km"], row["p90_error_km"]);
+        assert!(
+            crate::evaluation::summary(&db, start - chrono::Duration::hours(1), start)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE observation_stats")
+            .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        assert_eq!(summary(&db), expected);
+        db.put_emissions(std::slice::from_ref(&e)).unwrap();
+        assert_eq!(summary(&db), expected);
+        db.connection
+            .lock()
+            .unwrap()
+            .execute("UPDATE emissions SET body='{}' WHERE id='quiet'", [])
+            .unwrap();
+        assert_eq!(summary(&db), expected);
+
+        e.fault_injected = true;
+        db.put_emissions(&[e]).unwrap();
+        assert_eq!(summary(&db)[0]["observations"], 1);
+        let policy = crate::retention::Policy {
+            result_days: 0.,
+            negative_result_days: 1.,
+            ..Default::default()
+        };
+        db.prune(&policy, end.timestamp_millis() + 2 * 86_400_000)
+            .unwrap();
+        assert!(summary(&db).is_empty());
+    }
+
     #[test]
     fn tracks_survive_replacement_and_never_merge_anonymous_transmissions_by_frequency() {
         let dir = tempfile::tempdir().unwrap();

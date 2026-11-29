@@ -9,6 +9,7 @@ JSON over the same origin as the map. Times are RFC 3339 UTC. Request bodies are
 | GET | `/api/monitor` | Scheduler state only: `next_at`, `next_target_ids`, `interval_s`, pause `notice`, `last_jobs`; `null` without a monitor |
 | GET | `/api/tracks` | Emitter registry: fused positions with 95% ellipses (`since`, `band`, `bbox`) |
 | GET | `/api/tracks/{key}` | One emitter with its contributing observations |
+| GET | `/api/map` | Stored live map summaries by UTC interval and band |
 | GET | `/api/emissions` | Observations by time, band, mode and viewport |
 | GET | `/api/emissions/{id}` | One observation with every receiver, pair and evidence |
 | GET | `/api/emissions/{id}/evaluation` | Post-hoc distance to the hold-out reference, where one exists |
@@ -26,6 +27,10 @@ JSON over the same origin as the map. Times are RFC 3339 UTC. Request bodies are
 
 ## Observations
 
+`GET /api/map?start=…&end=…&band=all` requires an increasing UTC interval. It returns normal live observations whose recording overlaps the interval, newest first. The optional band uses the same names as `/api/emissions`. Each entry in `observations` has an ID, time, frequency, callsign when known, signal profile and confirmed receiver count. A single fix has an `estimate`. An ambiguous observation carries each measured alternative in `hypotheses`. A heard observation without a region has neither field.
+
+Each region includes its measured centre. FT8 and identified node summaries carry the extrema used to draw the locator outline in `bounds` ordered south, west, north, east. West can exceed east across the date line. Other profiles carry the measured polygon. The detail route serves the full evidence and contours. `total` counts all matching recording rows in the returned window, including silent ones. `truncated` is true when the window includes only the newest 50,000 rows. `live_enabled` reports whether capture is enabled on the server.
+
 ```text
 GET /api/emissions?mode=live&compact=true&start=2026-11-27T18:00:00Z&end=2026-11-27T19:00:00Z&band=40m&bbox=-10,35,30,60
 ```
@@ -39,6 +44,8 @@ GET /api/emissions?mode=live&compact=true&start=2026-11-27T18:00:00Z&end=2026-11
 
 Each estimate carries `center`, the 95% `polygon` and `radius_km`, `residual_us`, the a-posteriori `scale`, `dof` and a local east/north `covariance_km2` `[σee², σen, σnn²]`. Pairs are `delay_us` (arrival B minus A) with `sigma_us`; FT8 pairs come from per-receiver arrival times, so they close cycles exactly.
 
+New live captures can include a `timing_review` object in the full observation from `GET /api/emissions/{id}`. It records the number of independent `receivers`, `accepted_pairs` and single-pair refits attempted in `omissions_tested`. For identified FT8 transmissions, verified IBP beacons and phase-code verified DCF77, a connected network can yield a single additional region when every timing cycle closes and every single-pair omission preserves a compatible bounded region with at least four connected receivers. The outcome is `stable`, `ambiguous`, `unstable`, `inconsistent`, `undetermined` or `multiple_networks`. An unidentified transmission with a redundant network has outcome `unidentified` and retains any earlier hypotheses. Existing observations retain their original results.
+
 ## Emitter registry
 
 `GET /api/tracks?since=2026-11-27T00:00:00Z&band=40m` returns `tracks[]` with `track` (`key`, `callsign`, `profile`, `band`, `frequency_hz`, `center`, `covariance_km2`, `fixes`, `rejected`, `first_utc`, `last_utc`, `rf_utc`, `observations`) and `ellipse_95` (`major_km`, `minor_km`, `azimuth_deg` of the major axis from north). Keys are `call:<CALLSIGN>` for decoded identities, `ref:DCF77`, or `obs:<observation_id>` for an anonymous emission. Sharing a frequency does not establish transmitter identity. Fixes are fused by covariance intersection; a fix outside the 99.9% gate is counted in `rejected` and not fused.
@@ -46,6 +53,8 @@ Each estimate carries `center`, the 95% `polygon` and `radius_km`, `residual_us`
 ## Statistics
 
 `GET /api/stats?start=…&end=…` includes every live observation whose RF start falls in the half-open UTC interval. The rate divides the number of unique fixes by the full interval in hours. Error and coverage fields include their evaluation counts and use independent references where available. P50 averages the two middle values for an even sample. P90 uses nearest rank. The 68% coverage uses the local two-dimensional covariance ellipse and the 95% coverage uses the reported contour.
+
+SQLite stores the measured inputs for these statistics alongside each observation. Reprocessing a capture replaces its statistics in the same transaction. The API calculates distinct callsigns and percentiles over the requested interval from those individual measurements.
 
 `publication_latency_count`, `median_publication_latency_s` and `p90_publication_latency_s` measure from RF time to the first stored fix. Importing archived observations does not establish an original publication time. A node network without a UTC master can report relative delays but supplies no absolute RF latency. The map measures RF-to-display time after the rendering frame for newly received fixes represented by a visible overview marker or area group in the foreground tab. Inspection holds the current view. This session metric depends on the client clock.
 
@@ -76,5 +85,7 @@ Authorization: Bearer <administrator token>
 ```
 
 `source_ids` (3–12 directory ids) is optional. Several jobs can run at once (`max_parallel_jobs`) on disjoint receivers; a full house returns 409. Jobs are durable: `running`, `completed`, `awaiting_review`, `failed`, `interrupted` (after a restart; never retried automatically). Slot profiles (`ft8_v1`, `ncdxf_cw_v1`) and channels (`correlated_v1`) report `sampled_slots`/`decodes`/`messages`/`multi_receiver`/`located` or `segments`/`detected`/`located`.
+
+New slot-profile jobs include `timing_reviews`, counts by outcome for incomplete timing networks. New FT8 jobs also report `additional_signal_coverage` after committing decoded observations. Its `occupied` count covers sub-bands measured in the shared recording interval. `overlapping_ft8` counts those overlapping a decoded tone range in both frequency and time, including the filter transition. Among the remaining sub-bands, `correlated` have an accepted receiver pair and `with_timing_cycle` have at least four connected receivers with a redundant delay. The capture also stores these counts in `additional-signal-coverage.json`. A positive correlation qualifies its IQ for the existing verified-signal retention period and quota. A coverage failure adds an `error` to this field. The map retains the decoded observations. A restart can finish a marked new capture that was interrupted before persistence, including captures yielding zero observations. Previously completed windows keep their original processing.
 
 The administrator token (≥24 characters) comes from `MERIDIAN_ADMIN_TOKEN_FILE` or `MERIDIAN_ADMIN_TOKEN`; it is never returned or stored by the browser.

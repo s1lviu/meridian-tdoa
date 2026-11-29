@@ -1,10 +1,10 @@
 //! Post-hoc evaluation for published reference beacons. No imports into the solver or receiver selection.
-use chrono::{DateTime, Utc};
-use meridian_tdoa::{
+use crate::{
     geo, ibp,
     model::{Emission, Point},
     protocol,
 };
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -80,10 +80,10 @@ fn reference(e: &Emission) -> Option<Reference<'static>> {
             grid: None,
             source: &DCF.source,
         }),
-        meridian_tdoa::ft8_tdoa::PROFILE => {
+        crate::ft8_tdoa::PROFILE => {
             // The locator the station itself sent (hold-out; never a solver input).
             let grid = e.reference.as_ref()?.ft8.as_ref()?.grid.clone()?;
-            let (point, radius) = meridian_tdoa::calibration::grid4(&grid)?;
+            let (point, radius) = crate::calibration::grid4(&grid)?;
             Some(Reference {
                 point,
                 radius: Some(radius),
@@ -127,7 +127,7 @@ pub fn bands(
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     jobs: &[Value],
-    targets: &[meridian_tdoa::model::Target],
+    targets: &[crate::model::Target],
 ) -> Vec<Value> {
     let mut rows = vec![];
     for (band, hz) in std::iter::once(("LF", 77_500)).chain(ibp::CHANNELS) {
@@ -198,7 +198,7 @@ pub fn bands(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meridian_tdoa::model::{Identity, VerifiedReference};
+    use crate::model::{Identity, VerifiedReference};
     #[test]
     fn evaluation_uses_grid_only_for_the_correct_band_and_unique_fixes() {
         assert!(
@@ -254,14 +254,66 @@ mod tests {
     }
 }
 
+pub(crate) struct ObservationStats {
+    pub profile: String,
+    pub band: String,
+    pub start_utc: String,
+    pub callsign: Option<String>,
+    pub heard: bool,
+    pub timed: bool,
+    pub located: bool,
+    pub error_km: Option<f64>,
+    pub inside95: bool,
+    pub inside68: Option<bool>,
+    pub latency_ms: Option<i64>,
+}
+
+impl ObservationStats {
+    pub(crate) fn from_emission(e: &Emission, latency_ms: Option<i64>) -> Self {
+        let profile = match &e.reference {
+            Some(r) => r.profile.as_str(),
+            None if e.status == "no_verified_beacon" => ibp::PROFILE,
+            None => "unverified",
+        };
+        let band = crate::bands::name(e.frequency_hz).unwrap_or(match e.frequency_hz {
+            f if f < 300e3 => "LF",
+            f if f < 3e6 => "MF",
+            f if f < 30e6 => "HF",
+            f if f < 300e6 => "VHF",
+            f if f < 3e9 => "UHF",
+            _ => "SHF",
+        });
+        let evaluated = e
+            .estimate
+            .as_ref()
+            .and_then(|est| reference(e).map(|r| (est, r.point)));
+        Self {
+            profile: profile.to_owned(),
+            band: band.to_owned(),
+            start_utc: e.start_utc.clone(),
+            callsign: e.identity.as_ref().map(|i| i.callsign.clone()),
+            heard: e.detected,
+            timed: e.receivers.iter().filter(|r| r.confirmed).count() >= 2,
+            located: e.estimate.is_some(),
+            error_km: evaluated.map(|(est, point)| geo::distance(est.center, point)),
+            inside95: evaluated
+                .is_some_and(|(est, point)| crate::calibration::contains(&est.polygon, point)),
+            // 68% probability mass for the two-dimensional Gaussian ellipse.
+            inside68: evaluated
+                .and_then(|(est, point)| crate::calibration::mahalanobis2(est, point))
+                .map(|d2| d2 <= -2. * 0.32_f64.ln()),
+            latency_ms,
+        }
+    }
+}
+
 /// Worldwide summary for a UTC interval: one row per profile and band (or channel), with the
 /// post-hoc accuracy against the hold-out reference where one exists (DCF77, IBP, FT8 grid).
 pub fn summary(
-    db: &meridian_tdoa::db::Db,
+    db: &crate::db::Db,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
 ) -> anyhow::Result<Vec<Value>> {
-    use meridian_tdoa::calibration::{contains, mahalanobis2};
     use std::collections::BTreeMap;
     #[derive(Default)]
     struct Totals {
@@ -278,62 +330,30 @@ pub fn summary(
         latest: String,
     }
     let mut groups = BTreeMap::<(String, String), Totals>::new();
-    db.visit_live(
-        start.timestamp_millis(),
-        end.timestamp_millis(),
-        |e, published| {
-            let profile = e.reference.as_ref().map(|r| r.profile.as_str()).unwrap_or(
-                if e.status == "no_verified_beacon" {
-                    ibp::PROFILE
-                } else {
-                    "unverified"
-                },
-            );
-            let band = meridian_tdoa::bands::name(e.frequency_hz).unwrap_or(match e.frequency_hz {
-                f if f < 300e3 => "LF",
-                f if f < 3e6 => "MF",
-                f if f < 30e6 => "HF",
-                f if f < 300e6 => "VHF",
-                f if f < 3e9 => "UHF",
-                _ => "SHF",
-            });
-            let g = groups
-                .entry((profile.to_owned(), band.to_owned()))
-                .or_default();
-            g.observations += 1;
-            g.heard += e.detected as usize;
-            g.timed += (e.receivers.iter().filter(|r| r.confirmed).count() >= 2) as usize;
-            if let Some(id) = &e.identity {
-                g.calls.insert(id.callsign.clone());
-            }
-            if g.latest < e.start_utc {
-                g.latest.clone_from(&e.start_utc);
-            }
-            let Some(est) = &e.estimate else {
-                return;
-            };
-            g.fixes += 1;
-            // For legacy node reports the association time is the only UTC time available.
-            // A network latency measured from that time would omit transport and processing.
-            if e.has_rf_utc() {
-                if let (Some(seen), Some(rf)) = (published, meridian_tdoa::db::millis(&e.start_utc))
-                {
-                    if seen >= rf {
-                        g.latency.push((seen - rf) as f64 / 1000.);
-                    }
-                }
-            }
-            if let Some(r) = reference(&e) {
-                g.errors.push(geo::distance(est.center, r.point));
-                g.inside95 += contains(&est.polygon, r.point) as usize;
-                if let Some(d2) = mahalanobis2(est, r.point) {
-                    g.with_covariance += 1;
-                    // Exactly 68% probability mass for a 2-dimensional Gaussian ellipse.
-                    g.inside68 += (d2 <= -2. * 0.32_f64.ln()) as usize;
-                }
-            }
-        },
-    )?;
+    db.visit_stats(start.timestamp_millis(), end.timestamp_millis(), |sample| {
+        let g = groups.entry((sample.profile, sample.band)).or_default();
+        g.observations += 1;
+        g.heard += sample.heard as usize;
+        g.timed += sample.timed as usize;
+        g.fixes += sample.located as usize;
+        if let Some(call) = sample.callsign {
+            g.calls.insert(call);
+        }
+        if g.latest < sample.start_utc {
+            g.latest = sample.start_utc;
+        }
+        if let Some(latency) = sample.latency_ms {
+            g.latency.push(latency as f64 / 1000.);
+        }
+        if let Some(error) = sample.error_km {
+            g.errors.push(error);
+        }
+        g.inside95 += sample.inside95 as usize;
+        if let Some(inside) = sample.inside68 {
+            g.with_covariance += 1;
+            g.inside68 += inside as usize;
+        }
+    })?;
     let hours = (end - start).num_milliseconds() as f64 / 3_600_000.;
     let mut rows = Vec::new();
     for ((profile, band), mut g) in groups {

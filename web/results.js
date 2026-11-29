@@ -68,10 +68,8 @@ function drawLists(profile, keepList) {
       time: "±" + km(el.major_km) + " · " + ago(t.last_utc) };
     if (matches(row, t.frequency_hz)) rows.track.push(row);
   }
-  const seen = new Set();
-  for (const e of [...(state.data?.emissions || []), ...(state.data?.unlocated || [])]) {
-    if (seen.has(e.id) || (profile !== "all" && e.profile !== profile)) continue;
-    seen.add(e.id);
+  for (const e of state.data?.observations || []) {
+    if (profile !== "all" && e.profile !== profile) continue;
     const kind = e.estimate ? "single" : e.hypotheses?.length ? "ambiguous" : "heard";
     const row = { kind, id: e.id, name: label(e), raw: e,
       detail: kind === "ambiguous" ? e.hypotheses.length + " possible regions" : e.confirmed_count + " rx",

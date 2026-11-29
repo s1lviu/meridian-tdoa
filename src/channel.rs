@@ -17,6 +17,73 @@ pub struct Analysis {
     pub listened: Vec<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct Ft8Verification {
+    profile: String,
+    dial_hz: f64,
+    iq_center_hz: f64,
+    slots: Vec<SlotDecodes>,
+}
+#[derive(serde::Deserialize)]
+struct SlotDecodes {
+    slot_utc: chrono::DateTime<Utc>,
+    receivers: Vec<ReceiverDecodes>,
+}
+#[derive(serde::Deserialize)]
+struct ReceiverDecodes {
+    decodes: Vec<DecodedTone>,
+}
+#[derive(serde::Deserialize)]
+struct DecodedTone {
+    audio_hz: f64,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Coverage {
+    occupied: usize,
+    overlapping_ft8: usize,
+    correlated: usize,
+    with_timing_cycle: usize,
+    common_seconds: f64,
+    synchronized_receivers: usize,
+}
+
+/// Aggregate receive-side coverage of additional signals in the same FT8 IQ.
+pub fn ft8_coverage(path: &Path) -> Result<serde_json::Value> {
+    let m: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
+    pipeline::validate_manifest(&m)?;
+    ensure!(
+        m.review_timing_pairs
+            && m.mode == "live"
+            && m.kind == "amateur_digital"
+            && m.capture_profile.as_deref() == Some(crate::ft8_tdoa::PROFILE),
+        "Expected a new FT8 capture"
+    );
+    let proof: Ft8Verification = serde_json::from_slice(&std::fs::read(
+        path.with_file_name("ft8-verification.json"),
+    )?)?;
+    ensure!(
+        proof.profile == crate::ft8_tdoa::PROFILE
+            && proof.dial_hz == m.frequency_hz
+            && Some(proof.iq_center_hz) == m.iq_center_hz
+            && (proof.iq_center_hz - proof.dial_hz - crate::ft8_tdoa::IQ_OFFSET_HZ).abs() < 0.1,
+        "FT8 evidence does not match the recording"
+    );
+    let mut tones = Vec::new();
+    for slot in proof.slots {
+        for receiver in slot.receivers {
+            for tone in receiver.decodes {
+                tones.push((
+                    slot.slot_utc.timestamp_millis(),
+                    proof.dial_hz + tone.audio_hz,
+                ));
+            }
+        }
+    }
+    let (_, coverage) = analyze_recording(path, &m, Some(&tones))?;
+    Ok(serde_json::to_value(coverage)?)
+}
+
 pub fn analyze(path: &Path) -> Result<Analysis> {
     let m: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
     pipeline::validate_manifest(&m)?;
@@ -24,6 +91,14 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
         m.kind == "monitored_channel" && m.capture_profile.as_deref() == Some(PROFILE),
         "Channel analysis requires a monitored-channel capture"
     );
+    Ok(analyze_recording(path, &m, None)?.0)
+}
+
+fn analyze_recording(
+    path: &Path,
+    m: &Manifest,
+    ft8_tones: Option<&[(i64, f64)]>,
+) -> Result<(Analysis, Coverage)> {
     let root = path
         .parent()
         .context("Missing capture directory")?
@@ -42,7 +117,7 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
             "SHA-256 mismatch: {}",
             r.id
         );
-        match iq::read(&file, &m) {
+        match iq::read(&file, m) {
             Ok(t) if t.sync_error.is_none() => {
                 tracks.push(t);
                 receivers.push(r.clone());
@@ -57,7 +132,7 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
             }),
         }
     }
-    let week = iq::gps_week_start(&m)?;
+    let week = iq::gps_week_start(m)?;
     let start = tracks
         .iter()
         .map(|t| t.start())
@@ -77,14 +152,37 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
     let n = (overlap.max(0.) * fs) as usize;
     let mut emissions = vec![];
     let mut segments = vec![];
+    let mut coverage = Coverage {
+        synchronized_receivers: tracks.len(),
+        ..Coverage::default()
+    };
     if tracks.len() >= 2 && overlap >= 6. {
+        coverage.common_seconds = overlap;
+        let unix_offset = (week - m.gps_utc_offset_s) as f64;
+        let start_ms = ((unix_offset + start) * 1000.).floor() as i64;
+        let end_ms = ((unix_offset + end) * 1000.).ceil() as i64;
+        let known_tones: Vec<_> = ft8_tones
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&(slot, tone)| (slot < end_ms && slot + 15_000 > start_ms).then_some(tone))
+            .collect();
         let streams: Vec<Vec<_>> = tracks.iter().map(|t| t.resample(start, fs, n)).collect();
         let refs: Vec<&[_]> = streams.iter().map(|s| s.as_slice()).collect();
         segments = dsp::occupied(&refs, fs, 4800.);
         segments.sort_by(|a, b| b.peak_db.total_cmp(&a.peak_db));
         let coherent_s = if center < SKYWAVE_HZ { 2.0 } else { 0.25 };
+        coverage.occupied = segments.len();
         for seg in &segments {
             let edge = ((seg.high_hz - seg.low_hz) * 0.1).max(20.);
+            let guard = edge + fs / dsp::OCCUPANCY_FFT as f64;
+            let spacing = crate::ft8::TONE_SPACING_HZ;
+            if known_tones.iter().any(|tone| {
+                center + seg.low_hz - guard <= tone + 7.5 * spacing
+                    && center + seg.high_hz + guard >= tone - 0.5 * spacing
+            }) {
+                coverage.overlapping_ft8 += 1;
+                continue;
+            }
             let filtered: Vec<Vec<_>> = streams
                 .iter()
                 .map(|s| dsp::highpass(&dsp::bandpass(s, fs, seg.low_hz, seg.high_hz, edge)))
@@ -129,6 +227,15 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
                     pairs.push(p);
                 }
             }
+            if ft8_tones.is_some() {
+                if rx.iter().any(|r| r.confirmed) {
+                    coverage.correlated += 1;
+                    if !crate::timing_review::redundant_networks(&rx, &pairs).is_empty() {
+                        coverage.with_timing_cycle += 1;
+                    }
+                }
+                continue;
+            }
             for r in rx.iter_mut().filter(|r| !r.confirmed) {
                 r.reason = Some("Not correlated with another receiver in this sub-band".into());
             }
@@ -168,6 +275,7 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
                 detected,
                 spectrum: vec![],
                 processed_at: Utc::now().to_rfc3339(),
+                timing_review: None,
                 reference: Some(VerifiedReference {
                     node_utc: None,
                     profile: PROFILE.into(),
@@ -178,7 +286,7 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
                 excluded: excluded.clone(),
             };
             if detected {
-                pipeline::locate_receptions(&mut e);
+                pipeline::locate_recorded(&mut e, m.review_timing_pairs);
                 if e.estimate.is_some() {
                     e.reason = None;
                 }
@@ -190,21 +298,26 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
             emissions.push(e);
         }
     }
-    crate::store::atomic_json(
-        &root.join("channel-detection.json"),
-        &serde_json::json!({"profile":PROFILE,"iq_center_hz":center,"segments":segments,
+    if ft8_tones.is_none() {
+        crate::store::atomic_json(
+            &root.join("channel-detection.json"),
+            &serde_json::json!({"profile":PROFILE,"iq_center_hz":center,"segments":segments,
             "excluded":excluded.iter().map(|x| serde_json::json!({"id":x.receiver.id,"reason":x.reason})).collect::<Vec<_>>(),
             "uses_transmitter_coordinates":false}),
-    )?;
-    Ok(Analysis {
-        emissions,
-        segments,
-        listened: receivers
-            .into_iter()
-            .filter(|_| tracks.len() >= 2 && overlap >= 6.)
-            .map(|r| r.id)
-            .collect(),
-    })
+        )?;
+    }
+    Ok((
+        Analysis {
+            emissions,
+            segments,
+            listened: receivers
+                .into_iter()
+                .filter(|_| tracks.len() >= 2 && overlap >= 6.)
+                .map(|r| r.id)
+                .collect(),
+        },
+        coverage,
+    ))
 }
 
 #[cfg(test)]
@@ -325,6 +438,7 @@ mod tests {
                 note: "synthetic".into(),
             },
             emission_verified: false,
+            review_timing_pairs: false,
             identity: None,
             receivers,
             rejected_receivers: vec![],
@@ -345,6 +459,30 @@ mod tests {
             est.radius_km
         );
         assert!(err < 10.);
+        // Reuse these synthetic samples as an FT8 capture containing an unrelated signal.
+        let mut m = m;
+        m.kind = "amateur_digital".into();
+        m.capture_profile = Some(crate::ft8_tdoa::PROFILE.into());
+        m.frequency_hz = m.iq_center_hz.unwrap() - crate::ft8_tdoa::IQ_OFFSET_HZ;
+        m.review_timing_pairs = true;
+        std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+        let evidence = dir.path().join("ft8-verification.json");
+        let slot = |audio: f64| {
+            serde_json::json!({"profile":crate::ft8_tdoa::PROFILE,"dial_hz":m.frequency_hz,
+            "iq_center_hz":m.iq_center_hz,"slots":[{"slot_utc":format!("{t0}Z"),"receivers":[{"decodes":[{"audio_hz":audio}]}]}]})
+        };
+        std::fs::write(&evidence, serde_json::to_vec(&slot(0.)).unwrap()).unwrap();
+        let side = ft8_coverage(&path).unwrap();
+        assert!(
+            side["correlated"].as_u64().unwrap_or(0) > 0,
+            "Unmatched RF must count in the job coverage"
+        );
+        assert!(side["with_timing_cycle"].as_u64().unwrap_or(0) > 0);
+        std::fs::write(evidence, serde_json::to_vec(&slot(2500.)).unwrap()).unwrap();
+        let matched = ft8_coverage(&path).unwrap();
+        assert!(matched["correlated"].as_u64().unwrap() < side["correlated"].as_u64().unwrap());
+        assert!(matched.get("emissions").is_none());
+        assert!(matched.get("estimate").is_none());
     }
 }
 
