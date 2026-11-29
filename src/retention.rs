@@ -37,6 +37,10 @@ impl Default for Policy {
 
 const MARKER: &str = "retention.json";
 
+pub fn processed(capture_dir: &Path) -> bool {
+    capture_dir.join(MARKER).is_file()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Marker {
     verified: bool,

@@ -593,6 +593,144 @@ mod tests {
         (rx, pairs)
     }
 
+    fn public_timing_ring() -> crate::model::Emission {
+        let truth = Point {
+            lat: 45.5,
+            lon: 25.0,
+        };
+        let sites = [
+            Point {
+                lat: 47.2,
+                lon: 22.1,
+            },
+            Point {
+                lat: 44.0,
+                lon: 21.5,
+            },
+            Point {
+                lat: 43.6,
+                lon: 27.9,
+            },
+            Point {
+                lat: 47.6,
+                lon: 27.6,
+            },
+        ];
+        let (mut rx, mut pairs) = synthetic(truth, &sites, 1., &mut 42);
+        for r in &mut rx {
+            r.used = false;
+        }
+        pairs.retain(|p| !matches!((p.a.as_str(), p.b.as_str()), ("r0", "r2") | ("r1", "r3")));
+        serde_json::from_value(serde_json::json!({
+            "id":"test-ring", "dataset_id":"test", "mode":"live","fault_injected":false,
+            "title":"Synthetic public time reference", "frequency_hz":77500., "start_utc":"2026-01-01T00:00:00Z",
+            "end_utc":"2026-01-01T00:00:15Z", "status":"undetermined","reason":null,"identity":null,
+            "provenance":{"url":"https://example.org/test","note":"Synthetic fixture"},
+            "receivers":rx,"pairs":pairs,"estimate":null,"hypotheses":[],"detected":true,"spectrum":[],
+            "processed_at":"2026-01-01T00:00:16Z","reference":{"profile":crate::protocol::PROFILE,"three_receivers":null}
+        })).unwrap()
+    }
+
+    #[test]
+    fn prospective_verified_ring_requires_four_stable_pair_omissions() {
+        let mut e = public_timing_ring();
+        crate::pipeline::locate_recorded(&mut e, true);
+        assert!(
+            e.estimate.is_some(),
+            "The four receivers have a redundant connected ring"
+        );
+        assert_eq!(e.receivers.iter().filter(|r| r.used).count(), 4);
+        let review = &serde_json::to_value(e).unwrap()["timing_review"];
+        assert_eq!(review["outcome"], "stable");
+        assert_eq!(review["omissions_tested"], 4);
+    }
+
+    #[test]
+    fn prospective_verified_signal_uses_an_extra_site_when_a_quartet_is_collinear() {
+        let mut e = public_timing_ring();
+        let truth = Point {
+            lat: 45.5,
+            lon: 25.,
+        };
+        let sites = [
+            Point { lat: 42., lon: 24. },
+            Point { lat: 44., lon: 24. },
+            Point { lat: 47., lon: 24. },
+            Point { lat: 49., lon: 24. },
+            Point { lat: 46., lon: 28. },
+        ];
+        (e.receivers, e.pairs) = synthetic(truth, &sites, 1., &mut 42);
+        for r in &mut e.receivers {
+            r.used = false;
+        }
+        e.pairs
+            .retain(|p| p.b != "r4" || p.a == "r0" || p.a == "r2");
+        crate::pipeline::locate_recorded(&mut e, true);
+        assert!(
+            e.estimate.is_some(),
+            "A fifth site resolves the collinear quartet"
+        );
+        assert_eq!(
+            serde_json::to_value(e).unwrap()["timing_review"]["omissions_tested"],
+            8
+        );
+    }
+
+    #[test]
+    fn prospective_ring_keeps_unidentified_observations_and_archives_distinct() {
+        let mut e = public_timing_ring();
+        crate::pipeline::locate_recorded(&mut e, false);
+        assert!(e.estimate.is_none());
+        assert!(
+            serde_json::to_value(&e)
+                .unwrap()
+                .get("timing_review")
+                .is_none()
+        );
+        e.reference = None;
+        crate::pipeline::locate_recorded(&mut e, true);
+        let json = serde_json::to_value(e).unwrap();
+        assert!(json["estimate"].is_null());
+        assert_eq!(json["timing_review"]["outcome"], "unidentified");
+        assert_eq!(json["timing_review"]["accepted_pairs"], 4);
+    }
+
+    #[test]
+    fn prospective_ring_rejects_inconsistent_delays_and_an_unchecked_fourth_site() {
+        let mut e = public_timing_ring();
+        e.pairs[0].delay_us += 1000.;
+        crate::pipeline::locate_recorded(&mut e, true);
+        assert!(e.estimate.is_none());
+        assert_eq!(
+            serde_json::to_value(e).unwrap()["timing_review"]["outcome"],
+            "inconsistent"
+        );
+        let mut e = public_timing_ring();
+        // A triangle joined to a fourth receiver by just one edge.
+        let rx = &e.receivers;
+        let truth = Point {
+            lat: 45.5,
+            lon: 25.0,
+        };
+        let a = rx[0].receiver.position;
+        let b = rx[2].receiver.position;
+        let mut chord = e.pairs.remove(
+            e.pairs
+                .iter()
+                .position(|p| p.a == "r0" && p.b == "r3")
+                .unwrap(),
+        );
+        chord.b = "r2".into();
+        chord.delay_us = (distance(truth, b) - distance(truth, a)) / C_KM_S * 1e6;
+        e.pairs.push(chord);
+        crate::pipeline::locate_recorded(&mut e, true);
+        assert!(e.estimate.is_none());
+        assert_eq!(
+            serde_json::to_value(e).unwrap()["timing_review"]["outcome"],
+            "unstable"
+        );
+    }
+
     #[test]
     fn solver_recovers_a_synthetic_emitter_and_its_region_is_not_overconfident() {
         let truth = Point {

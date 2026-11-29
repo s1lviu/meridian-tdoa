@@ -261,21 +261,24 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
                     detected: heard > 0,
                     spectrum,
                     processed_at: Utc::now().to_rfc3339(),
+                    timing_review: None,
                     reference: None,
                     excluded: vec![],
                 };
                 if heard > 0 {
-                    pipeline::locate_receptions(&mut e);
-                    if e.estimate.is_some() {
-                        e.reason = None;
-                    }
                     e.reference = Some(VerifiedReference {
                         node_utc: None,
                         profile: PROFILE.into(),
-                        three_receivers: protocol::comparison(&e),
+                        three_receivers: None,
                         cw: proof.clone(),
                         ft8: None,
                     });
+                    pipeline::locate_recorded(&mut e, m.review_timing_pairs);
+                    if e.estimate.is_some() {
+                        e.reason = None;
+                    }
+                    let three = protocol::comparison(&e);
+                    e.reference.as_mut().unwrap().three_receivers = three;
                 }
                 emissions.push((e,serde_json::json!({"slot_utc":utc(slot),"scheduled_callsign":call,"receivers":proof})));
             }

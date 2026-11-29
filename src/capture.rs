@@ -792,6 +792,7 @@ async fn record_iq(capture: &Capture) -> Result<PathBuf> {
         gps_utc_offset_s: config.gps_utc_offset_s,
         provenance: target.eligibility_evidence.clone(),
         emission_verified: false,
+        review_timing_pairs: true,
         identity: None,
         receivers,
         rejected_receivers: vec![],

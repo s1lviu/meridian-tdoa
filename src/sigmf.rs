@@ -561,6 +561,7 @@ pub fn ingest(
             ),
         },
         emission_verified: false,
+        review_timing_pairs: true,
         identity: None,
         receivers,
         rejected_receivers: vec![],

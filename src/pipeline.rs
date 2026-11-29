@@ -201,6 +201,7 @@ pub fn process(manifest_path: &Path, fault_receiver: Option<&str>) -> Result<Emi
         detected: false,
         spectrum: vec![],
         processed_at: Utc::now().to_rfc3339(),
+        timing_review: None,
         reference: None,
         excluded: m.rejected_receivers.clone(),
     };
@@ -258,16 +259,32 @@ pub fn process(manifest_path: &Path, fault_receiver: Option<&str>) -> Result<Emi
         .receivers
         .iter()
         .any(|r| r.signal_score_db >= 15. || r.confirmed);
-    locate_receptions(&mut e);
+    e.reference = crate::protocol::reference_view(&e, &root);
+    locate_recorded(&mut e, m.review_timing_pairs);
     if !e.detected {
         e.status = "no_detection".into();
         e.reason=Some("No emission detected by the spectral/correlation detector in this recorded channel and interval; this does not describe the entire band or map".into());
     }
-    e.reference = crate::protocol::reference_view(&e, &root);
+    if e.reference.is_some() {
+        let three = crate::protocol::comparison(&e);
+        e.reference.as_mut().unwrap().three_receivers = three;
+    }
     Ok(e)
 }
 
-pub(crate) fn locate_receptions(e: &mut Emission) {
+pub(crate) fn locate_recorded(e: &mut Emission, review_new_pairs: bool) {
+    let clique = locate_receptions(e);
+    if review_new_pairs
+        && e.mode == "live"
+        && !e.fault_injected
+        && e.detected
+        && e.estimate.is_none()
+    {
+        crate::timing_review::review(e, clique);
+    }
+}
+
+pub(crate) fn locate_receptions(e: &mut Emission) -> usize {
     // Largest fully correlated synchronized subset; other confirmed receptions remain visible.
     let mut best = vec![];
     for mask in 0usize..(1 << e.receivers.len()) {
@@ -353,6 +370,7 @@ pub(crate) fn locate_receptions(e: &mut Emission) {
             r.used = false;
         }
     }
+    best.len()
 }
 
 pub fn save(result: &Emission, dir: &Path) -> Result<()> {
