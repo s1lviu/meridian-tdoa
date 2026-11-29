@@ -1,86 +1,66 @@
 # Meridian TDoA
 
-**Live transmitter locations measured from synchronized radio recordings.**
+Meridian estimates where a radio signal came from by measuring the **time difference of arrival** (TDoA) between synchronized software-defined radios (SDRs). Open a reception to see which receivers heard it and which parts of the world fit their measurements.
 
-Meridian records the same transmission on several synchronized software-defined radios, measures the differences in arrival time (TDoA) and plots where the transmitter can be. Every position comes from our own IQ samples: no spot feeds, no self-reported locations, no MQTT.
+**[Open the live map](https://meridian.145500.xyz/)** · [Try the recorded example](#quick-start) · [Field measurements](docs/VALIDATION.md)
 
-[![Verify Meridian](https://github.com/s1lviu/meridian-tdoa/actions/workflows/ci.yml/badge.svg)](https://github.com/s1lviu/meridian-tdoa/actions/workflows/ci.yml)
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/images/dcf77-replay-mobile.png">
+  <img src="docs/images/dcf77-replay.png" alt="Meridian showing three receivers and the dashed outline of Region A for DCF77. The result panel offers both Region A and Region B.">
+</picture>
 
-[Live radio transmitter map](https://meridian.145500.xyz/) · [What it locates](#what-it-locates-and-how-well) · [Quick start](#quick-start) · [Any SDR](#any-sdr) · [Documentation](#documentation)
+*Three receivers recorded the German DCF77 time signal on 13 August 2020. The green dots mark the receivers. The dashed outline shows Region A in central Europe. The same timings also fit Region B in the South Pacific.* [Recording credits](THIRD_PARTY.md)
 
-## What it locates, and how well
+## Read the map
 
-Field results use recordings from public receivers. The node row describes a controlled hardware-interface test. See the [validation report](docs/VALIDATION.md).
+After transmitting FT8 on a monitored band, search the live map for your callsign. If your message was heard within the selected time window, open the observation to see which receivers picked it up. You can also search by frequency.
 
-| Signal | How it is measured | Measured so far |
-|---|---|---|
-| **DCF77, 77.5 kHz** (LF ground wave) | Correlation between receivers, phase code verified per receiver | 32 four-receiver fixes, median **10.5 km**, 95% region contains the reference in **32/32** |
-| **FT8 amateur stations** (HF, decoded from our own IQ) | Each receiver timed against the waveform rebuilt from the decoded message | Two fixes, **194 km** and **274 km** from the centres of the transmitted locator squares. 595 decoded observations across 16 captures. |
-| **Unknown emitters** in a monitored channel | CFAR finds occupied sub-bands; each is correlated and located | On 648 kHz two independent four-receiver windows yielded 95% regions with radii of **438 km** and **970 km**. Live LF and 5 MHz trials are recorded in the validation report. |
-| **Own nodes** (any SDR) | Arrival times reported by edge nodes, clocks disciplined by GNSS or synchronized from reference emitters | Verified end to end with simulated nodes |
+- **Located emitters** have a unique bounded estimate supported by at least four synchronized receivers. The outline shows the model’s 95% uncertainty region. Repeated fixes can form a track.
+- **Ambiguous observations** have one or more candidate regions. Select **Region A** or **Region B** to inspect each one, or **Show all regions** to see them together. Three receivers can produce useful candidates while leaving the position undetermined.
+- **Heard without a region** means receivers detected the signal and the available timings could not bound its location. Open the observation to see which receivers contributed.
 
-The physics sets the scale: LF ground wave reaches kilometres; HF paths via the ionosphere and narrowband signals give hundreds of kilometres per fix. Meridian publishes a unique position only with **four or more receivers** and one bounded solution. Receivers on one side of a station can leave the range poorly constrained.
-
-## How it works
-
-1. **Capture** — public KiwiSDRs (GNSS-timestamped IQ, used within their operators' published policy and a per-receiver daily budget) or your own SDR nodes (SigMF recordings, or arrival-time reports).
-2. **Detect** — decode FT8 locally, verify DCF77's phase code, or find occupied sub-bands with CFAR.
-3. **Time** — matched filter against the rebuilt waveform, or Doppler-tolerant cross-correlation, with an uncertainty estimated from the data itself.
-4. **Locate** — all receiver pairs reduced to independent differences (generalized least squares on the WGS84 ellipsoid), global search, 95% region scaled by the measurements' own consistency.
-5. **Track** — successive fixes of the same transmitter fused by covariance intersection into one emitter on the map.
-
-The map receives changes as they happen (server-sent events). Raw IQ is kept only while useful (24 h when verified, deleted immediately otherwise); results and the emitter registry live in SQLite.
-
-Open a numbered area on the flat map to choose an emitter, or search the results by callsign or frequency. **Spans regions** lists emitters with broad uncertainty at the current zoom. Selecting an ambiguous observation shows all its possible regions. **Map key** explains the symbols and controls the optional background fixes and receiver markers. The selected result also offers a globe with a far-side indicator and a return to the flat map.
+For FT8, Meridian uses the waveform of the decoded message to measure its arrival at each receiver. For DCF77, it checks the time signal’s phase code. Each observation includes the receiver evidence and measured delays.
 
 ## Quick start
 
-Build with Rust 1.100 and a C compiler. Direct KiwiSDR capture uses the native Rust client. The optional KiwiClient transport requires Python 3 with NumPy.
+To explore the example on your own computer, install Rust 1.100.0 and a C compiler, then run the following in a terminal.
 
 ```sh
-MERIDIAN_CONFIG=config/production.json cargo run --release --locked
+git clone https://github.com/s1lviu/meridian-tdoa.git
+cd meridian-tdoa
+MERIDIAN_DIRECTORY_OFFLINE=1 cargo run --locked
 ```
 
-Open [localhost:3000](http://localhost:3000/). The production profile monitors DCF77, MSF, two public AM channels (648 kHz and 5 MHz) and five FT8 bands, choosing receivers from the public directory. The map shows live data only; the bundled 2020 DCF77 recording is a test fixture.
+The default configuration leaves live capture off, and this command skips receiver-directory refreshes. Open the bundled recording. Select **Show receiver extent** for the view above, then **Region B** to see the alternative. [Open the DCF77 recording on localhost](http://localhost:3000/?observation=dcf77-20200813)
 
-With Docker:
+To collect new observations, the production profile monitors DCF77, five amateur FT8 bands and selected LF, MF and HF channels. It respects public KiwiSDR operators’ access policies and per-receiver time budgets. [Run the live monitor](docs/PRODUCTION.md) · [Self-host with Docker](docs/HOSTING.md#own-server-behind-apache)
 
-```sh
-docker build -t meridian-tdoa:0.3.0 .
-docker run --rm --init -p 3000:3000 -e MERIDIAN_CONFIG=/app/config/production.json -v meridian-data:/app/data meridian-tdoa:0.3.0
-```
+## What it locates, and how well
 
-Single measurements from the command line:
+These are results from the field tests on **27 November 2026**. Known transmitter positions and grid squares sent in FT8 messages enter the comparison only after Meridian has produced its estimate.
 
-```sh
-meridian-tdoa capture ft8-40m --directory 12 --near 48,10   # pick 12 spread receivers near a point
-meridian-tdoa process data/captures/<id>/manifest.json
-meridian-tdoa calibrate ft8                                 # post-hoc accuracy against sent locators
-```
+| Signal | Measured result |
+| --- | --- |
+| DCF77 time broadcast, 77.5 kHz | Four receivers gave 32 fixes. The median error was **10.5 km**, and all 32 model regions contained the published transmitter position. |
+| Amateur FT8, 40 m | Sixteen captures yielded 595 decoded observations. Two gave unique fixes, **194 km** and **274 km** from the centres of the grid squares sent by the stations. |
+
+Ionospheric propagation on shortwave can make a region hundreds of kilometres wide. The validation report also covers signals heard on monitored channels, including two four-receiver observations at 648 kHz. [Method, field results and limitations](docs/VALIDATION.md)
 
 ## Any SDR
 
-TDoA is a clock problem first. An SDR can contribute when its samples carry time:
-
-- **GNSS-disciplined** (USRP with GPSDO, any SDR with a PPS-stamped recorder, KiwiSDR): use `meridian-node capture` with a compatible SoapySDR GPSDO driver, or record SigMF with `core:datetime` anchors and drop the files in `data/inbox/<event>/` (or `meridian-tdoa ingest DIR`).
-- **Free-running** (RTL-SDR, Airspy, HackRF, SDRplay): report arrival times with `meridian-node`; the server synchronizes the clocks from emitters with published positions, from matching reports of the same reference signal.
-- **Not usable for TDoA:** audio-only web receivers (WebSDR, OpenWebRX) — they carry no sample timing.
-
-See [any-SDR nodes](docs/NODES.md).
+You can contribute timestamped recordings from a GNSS-disciplined receiver or send arrival-time measurements from your own nodes. Meridian can synchronize free-running nodes using shared reference signals. Audio-only receiver feeds lack the sample timing this requires. [SDR hardware, SigMF recordings and nodes](docs/NODES.md)
 
 ## Documentation
 
-| I want to… | Read |
-|---|---|
-| Understand the measurements and their limits | [Method and validation](docs/VALIDATION.md) |
-| Run it, configure receivers, retention and the monitor | [Deployment and operation](docs/PRODUCTION.md) |
-| Run it on your own server behind Apache and Cloudflare | [Own server](docs/HOSTING.md#own-server-behind-apache) |
-| Add my own SDR nodes | [Nodes, SigMF and detections](docs/NODES.md) |
-| Integrate with the backend | [API reference](docs/API.md) |
-| Use public KiwiSDRs fairly | [Live sources](docs/LIVE-SOURCES.md) |
-| Build and test | [Development guide](docs/DEVELOPMENT.md) |
-| Work on the code with an AI coding agent | [Agent guide](AGENTS.md) |
+| I want to… | Start here |
+| --- | --- |
+| Configure the monitor, storage or public receivers | [Operations](docs/PRODUCTION.md) · [Receiver fair use](docs/LIVE-SOURCES.md) |
+| Read results from another application | [HTTP API and events](docs/API.md) |
+| Build, test or use the command line | [Development guide](docs/DEVELOPMENT.md) |
+| Report a problem or contribute a change | [GitHub issues](https://github.com/s1lviu/meridian-tdoa/issues) · [Contributing](CONTRIBUTING.md) |
+
+[![Verify Meridian on main](https://github.com/s1lviu/meridian-tdoa/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/s1lviu/meridian-tdoa/actions/workflows/ci.yml)
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). Bundled recordings, libraries and data keep their own licenses: [third-party notices](THIRD_PARTY.md).
+Meridian is licensed under GPL-3.0-or-later. Bundled recordings, map data and libraries have their own terms. [License](LICENSE) · [Third-party notices](THIRD_PARTY.md)
