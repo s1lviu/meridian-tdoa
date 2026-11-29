@@ -37,7 +37,7 @@ Only committed files are shipped.
 Limits of the running service (`deploy/host/compose.yaml`):
 
 - **CPU and memory:**
-  - 3 GiB of memory without swap (`MERIDIAN_MEMORY`);
+  - a configurable memory limit without swap (`MERIDIAN_MEMORY`, initially 3 GiB). Setup preserves the host's existing setting.
   - 2 CPUs (`MERIDIAN_CPUS`) at half the default CPU weight;
   - `oom_score_adj` 500, so it is the first candidate if the host runs out of memory.
 - **Processes and files:** 256 processes and 8192 open files.

@@ -15,9 +15,12 @@ function trackArea({ track: t, ellipse_95: el }) {
     gridDisplay(t.profile, t.callsign), "track", trackName(t));
 }
 function observationAreas(e, profile) {
-  const grid = gridDisplay(e.reference?.profile || e.profile || profile, e.identity?.callsign);
-  return (e.estimate ? [e.estimate] : e.hypotheses || []).map((s, i) =>
-    region(polygon(s), s.center, grid, e.estimate ? "fix" : "hypothesis", e.estimate ? label(e) : candidateName(i)));
+  const grid = gridDisplay(e.reference?.profile || e.profile || profile, e.callsign || e.identity?.callsign);
+  return (e.estimate ? [e.estimate] : e.hypotheses || []).map((s, i) => {
+    const b = s.bounds;
+    const points = b ? [[b[0], b[1]], [b[2], b[3]]] : polygon(s);
+    return region(points, s.center, grid, e.estimate ? "fix" : "hypothesis", e.estimate ? label(e) : candidateName(i));
+  });
 }
 const candidateName = i => i < 26 ? String.fromCharCode(65 + i) : String(i + 1);
 function visibleRing(area) {

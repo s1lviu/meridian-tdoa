@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use meridian_tdoa::{
     bands, capture,
     db::{self, Db},
-    directory, ft8_tdoa, geo, ibp,
+    directory, evaluation, ft8_tdoa, geo, ibp,
     model::*,
     pipeline, protocol, retention, store,
 };
@@ -24,7 +24,6 @@ use std::{
     },
 };
 use tower_http::services::ServeDir;
-mod evaluation;
 mod monitor;
 
 #[derive(Clone)]
@@ -177,18 +176,57 @@ fn internal(e: impl std::fmt::Display) -> Error {
     Error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
 }
 /// Every observation matching the non-geographic filters, newest first.
-fn select(app: &App, s: &Selection) -> Result<Vec<Emission>, Error> {
-    app.db
-        .emissions(&db::Query {
-            mode: s.mode.clone(),
-            fault: s.fault,
-            low_hz: s.low,
-            high_hz: s.high,
-            start_ms: s.start.timestamp_millis(),
-            end_ms: s.end.timestamp_millis(),
+impl Selection {
+    fn database_query(&self) -> db::Query {
+        db::Query {
+            mode: self.mode.clone(),
+            fault: self.fault,
+            low_hz: self.low,
+            high_hz: self.high,
+            start_ms: self.start.timestamp_millis(),
+            end_ms: self.end.timestamp_millis(),
             limit: 50_000,
-        })
-        .map_err(internal)
+        }
+    }
+}
+
+fn select(app: &App, s: &Selection) -> Result<Vec<Emission>, Error> {
+    app.db.emissions(&s.database_query()).map_err(internal)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MapQuery {
+    start: String,
+    end: String,
+    band: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct MapResponse {
+    #[serde(flatten)]
+    window: db::MapWindow,
+    live_enabled: bool,
+}
+
+async fn map_overview(State(app): State<App>, Query(q): Query<MapQuery>) -> Api<MapResponse> {
+    let query = selection(Filters {
+        start: Some(q.start),
+        end: Some(q.end),
+        band: q.band,
+        mode: Some("live".into()),
+        ..Default::default()
+    })?
+    .database_query();
+    let db = app.db.clone();
+    let window = tokio::task::spawn_blocking(move || db.map_window(&query))
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
+    Ok(Json(MapResponse {
+        window,
+        live_enabled: app.config.live_enabled,
+    }))
 }
 // Observations arrive newest first. Earlier contours are reusable only for fixed reference beacons.
 fn latest_signals<'a>(selected: &[&'a Emission]) -> Vec<(&'a Emission, Option<&'a Emission>)> {
@@ -882,9 +920,57 @@ fn slot_profile(m: &Manifest) -> bool {
         Some(ibp::PROFILE) | Some(ft8_tdoa::PROFILE) | Some(meridian_tdoa::channel::PROFILE)
     )
 }
+fn needs_capture_recovery(db: &Db, dir: &Path, m: &Manifest) -> anyhow::Result<bool> {
+    if !m.review_timing_pairs
+        || m.mode != "live"
+        || dir.file_name().and_then(|s| s.to_str()) != Some(&m.id)
+    {
+        return Ok(false);
+    }
+    let unfinished = if slot_profile(m) {
+        !retention::processed(dir)
+    } else {
+        m.emission_verified
+    };
+    Ok(unfinished && !db.has_dataset(&m.id)?)
+}
+
+#[cfg(test)]
+#[test]
+fn prospective_recovery_skips_legacy_and_completed_empty_captures() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Db::open(&root.path().join("test.sqlite")).unwrap();
+    let dir = root.path().join("sample");
+    std::fs::create_dir(&dir).unwrap();
+    let mut m: Manifest = serde_json::from_value(json!({
+        "id":"sample","title":"synthetic","mode":"live","kind":"amateur_digital","frequency_hz":7074000,
+        "capture_profile":ft8_tdoa::PROFILE,"capture_utc":"2026-01-01T00:00:00Z","gps_utc_offset_s":18,
+        "provenance":{"url":"https://example.org/test","note":"Synthetic fixture"},"receivers":[]
+    })).unwrap();
+    assert!(
+        !needs_capture_recovery(&db, &dir, &m).unwrap(),
+        "An unversioned archive must remain untouched"
+    );
+    m.review_timing_pairs = true;
+    assert!(needs_capture_recovery(&db, &dir, &m).unwrap());
+    retention::mark(&dir, false).unwrap();
+    assert!(
+        !needs_capture_recovery(&db, &dir, &m).unwrap(),
+        "A completed zero-row capture has a durable retention marker"
+    );
+    m.capture_profile = Some(meridian_tdoa::protocol::PROFILE.into());
+    m.kind = "public_time_reference".into();
+    assert!(!needs_capture_recovery(&db, &dir, &m).unwrap());
+    m.emission_verified = true;
+    assert!(
+        needs_capture_recovery(&db, &dir, &m).unwrap(),
+        "A reviewed signal can have a retention marker before its row is saved"
+    );
+}
+
 fn process_ibp(db: &Db, path: &Path, capture_id: &str) -> anyhow::Result<(Vec<Emission>, Value)> {
     let m: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
-    let (emissions, summary) = if m.capture_profile.as_deref() == Some(ft8_tdoa::PROFILE) {
+    let (emissions, mut summary) = if m.capture_profile.as_deref() == Some(ft8_tdoa::PROFILE) {
         let a = ft8_tdoa::analyze(path)?;
         if a.sampled_slots > 0 {
             let mut strength = HashMap::<&str, f64>::new();
@@ -941,6 +1027,25 @@ fn process_ibp(db: &Db, path: &Path, capture_id: &str) -> anyhow::Result<(Vec<Em
         (a.emissions, s)
     };
     db.replace_dataset(capture_id, &emissions)?;
+    if m.review_timing_pairs {
+        let mut counts = std::collections::BTreeMap::new();
+        for review in emissions.iter().filter_map(|e| e.timing_review.as_ref()) {
+            *counts.entry(review.outcome.as_str()).or_insert(0usize) += 1;
+        }
+        summary["timing_reviews"] = json!(counts);
+        if m.capture_profile.as_deref() == Some(ft8_tdoa::PROFILE) {
+            // The primary FT8 observations are already committed, even if coverage fails.
+            let mut coverage = meridian_tdoa::channel::ft8_coverage(path)
+                .unwrap_or_else(|err| json!({"error":err.to_string()}));
+            if let Err(err) = store::atomic_json(
+                &path.with_file_name("additional-signal-coverage.json"),
+                &coverage,
+            ) {
+                coverage["evidence_error"] = json!(err.to_string());
+            }
+            summary["additional_signal_coverage"] = coverage;
+        }
+    }
     Ok((emissions, summary))
 }
 /// Listen-then-measure evidence of the DCF77 profile: whether each receiver's IQ carried the
@@ -993,16 +1098,31 @@ fn a_receiver_missing_the_dcf77_phase_code_twice_is_skipped_on_the_channel() {
     assert!(r.quiet.contains("deaf"));
     assert!(!r.quiet.contains("heard"));
 }
-/// Keep positively correlated IQ under the verified TTL, including anonymous signals.
-fn worth_keeping(rows: &[Emission]) -> bool {
-    rows.iter().any(|e| {
-        e.detected
-            && (e.pairs.iter().any(|p| p.accepted)
-                || (e.identity.is_some()
-                    && e.reference
-                        .as_ref()
-                        .is_some_and(|r| r.profile == ibp::PROFILE)))
-    })
+#[cfg(test)]
+#[test]
+fn additional_signal_iq_follows_the_existing_verified_retention_policy() {
+    assert!(!keep_capture_iq(
+        &[],
+        &json!({"additional_signal_coverage":{"occupied":5,"correlated":0}})
+    ));
+    assert!(keep_capture_iq(
+        &[],
+        &json!({"additional_signal_coverage":{"correlated":1}})
+    ));
+}
+/// Keep corroborated RF under the existing verified-IQ retention policy.
+fn keep_capture_iq(rows: &[Emission], summary: &Value) -> bool {
+    summary["additional_signal_coverage"]["correlated"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+        || rows.iter().any(|e| {
+            e.detected
+                && (e.pairs.iter().any(|p| p.accepted)
+                    || (e.identity.is_some()
+                        && e.reference
+                            .as_ref()
+                            .is_some_and(|r| r.profile == ibp::PROFILE)))
+        })
 }
 async fn finish(app: App, id: String, path: Result<PathBuf, anyhow::Error>, fault: Option<String>) {
     if let Ok(p) = &path {
@@ -1019,7 +1139,11 @@ async fn finish(app: App, id: String, path: Result<PathBuf, anyhow::Error>, faul
                             .and_then(|v| v);
                     let mut value = match result {
                         Ok((rows, summary)) => {
-                            retire_capture(&app.config.retention, p, worth_keeping(&rows));
+                            retire_capture(
+                                &app.config.retention,
+                                p,
+                                keep_capture_iq(&rows, &summary),
+                            );
                             summary
                         }
                         Err(err) => {
@@ -1072,14 +1196,20 @@ async fn finish(app: App, id: String, path: Result<PathBuf, anyhow::Error>, faul
             .and_then(|r| r),
         Err(e) => Err(e),
     };
-    if let (Some(m), Ok(e)) = (&manifest, &result) {
-        if e.mode == "live" {
-            retire_capture(&app.config.retention, m, e.detected);
-        }
-    }
     let value = match result {
         Ok(e) => match app.db.put_emissions(std::slice::from_ref(&e)) {
-            Ok(()) => json!({"id":id,"status":"completed","emission_id":e.id}),
+            Ok(()) => {
+                if e.mode == "live"
+                    && let Some(path) = &manifest
+                {
+                    retire_capture(&app.config.retention, path, e.detected);
+                }
+                let mut job = json!({"id":id,"status":"completed","emission_id":e.id});
+                if let Some(review) = &e.timing_review {
+                    job["timing_reviews"] = json!({(review.outcome.as_str()):1});
+                }
+                job
+            }
             Err(err) => {
                 json!({"id":id,"status":"failed","persistence_error":err.to_string(),"error":err.to_string()})
             }
@@ -1485,7 +1615,7 @@ async fn main() -> anyhow::Result<()> {
             let db = Db::open(Path::new("data/meridian.sqlite"))?;
             let (rows, summary) = process_ibp(&db, Path::new(path), &m.id)?;
             if m.mode == "live" {
-                retire_capture(&policy, Path::new(path), worth_keeping(&rows));
+                retire_capture(&policy, Path::new(path), keep_capture_iq(&rows, &summary));
             }
             println!("{}", serde_json::to_string_pretty(&summary)?);
             return Ok(());
@@ -1531,7 +1661,11 @@ async fn main() -> anyhow::Result<()> {
         let db = Db::open(Path::new("data/meridian.sqlite"))?;
         let m: Manifest = serde_json::from_slice(&std::fs::read(&manifest)?)?;
         let (rows, summary) = process_ibp(&db, &manifest, &m.id)?;
-        retire_capture(&config.retention, &manifest, worth_keeping(&rows));
+        retire_capture(
+            &config.retention,
+            &manifest,
+            keep_capture_iq(&rows, &summary),
+        );
         println!("{}", serde_json::to_string_pretty(&summary)?);
         return Ok(());
     }
@@ -1634,7 +1768,7 @@ async fn main() -> anyhow::Result<()> {
             "Imported {imported} observation(s) and {imported_jobs} job(s) into data/meridian.sqlite"
         );
     }
-    // Recover only a known IBP capture saved before its slot bundle was stored.
+    // Resume interrupted captures from this analysis generation. Older manifests stay archived.
     if let Ok(captures) = std::fs::read_dir("data/captures") {
         for entry in captures.flatten() {
             let path = entry.path().join("manifest.json");
@@ -1644,14 +1778,20 @@ async fn main() -> anyhow::Result<()> {
             else {
                 continue;
             };
-            if !slot_profile(&m)
-                || entry.file_name().to_str() != Some(m.id.as_str())
-                || db.has_dataset(&m.id)?
-            {
+            if !needs_capture_recovery(&db, &entry.path(), &m)? {
                 continue;
             }
-            if let Err(err) = process_ibp(&db, &path, &m.id) {
-                eprintln!("Could not process IBP capture {}: {err}", m.id);
+            let saved = if slot_profile(&m) {
+                process_ibp(&db, &path, &m.id)
+                    .map(|(rows, summary)| keep_capture_iq(&rows, &summary))
+            } else {
+                pipeline::process(&path, None).and_then(|e| {
+                    db.put_emissions(std::slice::from_ref(&e))?;
+                    Ok(e.detected)
+                })
+            };
+            if let Err(err) = saved.and_then(|verified| retention::mark(&entry.path(), verified)) {
+                eprintln!("Could not recover capture {}: {err}", m.id);
             }
         }
     }
@@ -1789,7 +1929,11 @@ async fn main() -> anyhow::Result<()> {
                         )?;
                         let m: Manifest = serde_json::from_slice(&std::fs::read(&manifest)?)?;
                         let (rows, summary) = process_ibp(&app.db, &manifest, &m.id)?;
-                        retire_capture(&app.config.retention, &manifest, worth_keeping(&rows));
+                        retire_capture(
+                            &app.config.retention,
+                            &manifest,
+                            keep_capture_iq(&rows, &summary),
+                        );
                         Ok(summary)
                     };
                     match run() {
@@ -1820,12 +1964,22 @@ async fn main() -> anyhow::Result<()> {
     });
     let retention_app = app.clone();
     tokio::spawn(async move {
+        let day = std::time::Duration::from_secs(24 * 3600);
+        let mut last_optimized = std::time::Instant::now();
         loop {
             if retention_app.stopping.load(Ordering::SeqCst) {
                 break;
             }
             let policy = retention_app.config.retention.clone();
             let db = retention_app.db.clone();
+            if last_optimized.elapsed() >= day {
+                let writer = db.clone();
+                match tokio::task::spawn_blocking(move || writer.optimize()).await {
+                    Ok(Ok(())) => last_optimized = std::time::Instant::now(),
+                    Ok(Err(e)) => eprintln!("SQLite optimization failed: {e}"),
+                    Err(e) => eprintln!("SQLite optimization worker failed: {e}"),
+                }
+            }
             let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let iq = retention::sweep(Path::new("data/captures"), &policy, Utc::now())?;
                 let rows = db.prune(&policy, Utc::now().timestamp_millis())?;
@@ -1860,6 +2014,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/ready", get(ready))
         .route("/api/sources", get(source_directory))
         .route("/api/directory/refresh", post(update_directory))
+        .route("/api/map", get(map_overview))
         .route("/api/emissions", get(emissions))
         .route("/api/emissions/{id}", get(detail))
         .route("/api/emissions/{id}/evaluation", get(evaluate_observation))

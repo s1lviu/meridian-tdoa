@@ -57,6 +57,9 @@ pub struct Manifest {
     pub provenance: Evidence,
     #[serde(default)]
     pub emission_verified: bool,
+    /// Written on new captures. Missing on archives collected before timing-network review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_timing_pairs: bool,
     pub identity: Option<Identity>,
     pub receivers: Vec<Receiver>,
     /// Receivers whose IQ failed the RF verifier; kept for provenance, never localized.
@@ -136,6 +139,14 @@ pub struct VerifiedReference {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimingReview {
+    pub outcome: String,
+    pub receivers: usize,
+    pub accepted_pairs: usize,
+    pub omissions_tested: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Emission {
     pub id: String,
     pub dataset_id: String,
@@ -157,6 +168,8 @@ pub struct Emission {
     pub detected: bool,
     pub spectrum: Vec<[f64; 2]>,
     pub processed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing_review: Option<TimingReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<VerifiedReference>,
     /// Receivers captured but excluded by the RF verifier before correlation.

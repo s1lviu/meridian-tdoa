@@ -284,10 +284,12 @@ fn chi2_quantile(nu: f64, z: f64) -> f64 {
 /// Φ⁻¹(1 − 10⁻⁶): per-bin false-alarm probability of the occupancy detector.
 const Z_PFA_1E6: f64 = 4.753424;
 
+pub(crate) const OCCUPANCY_FFT: usize = 1024;
+
 /// CFAR occupancy: Welch PSD (1024-point Hann, 50% overlap) per stream, normalized by its own
 /// median, averaged over streams; bins above the χ² threshold for P_fa = 10⁻⁶ form segments.
 pub fn occupied(streams: &[&[Complex<f64>]], fs: f64, passband_hz: f64) -> Vec<Segment> {
-    let n = 1024usize;
+    let n = OCCUPANCY_FFT;
     let hop = n / 2;
     let mut planner = FftPlanner::new();
     let fft = planner.plan_fft_forward(n);

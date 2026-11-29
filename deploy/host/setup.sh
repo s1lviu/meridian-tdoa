@@ -4,6 +4,7 @@
 #   DOMAIN       public hostname (required)
 #   PORT         local port of the service, bound to 127.0.0.1 (default 8790)
 #   DATA_SIZE    size of the dedicated data filesystem (default 10G)
+#   MERIDIAN_MEMORY  container memory limit (existing host setting, initially 3g)
 #   DEPLOY_USER  user that runs deployments, member of the docker group (default: $SUDO_USER)
 #
 # The application listens on 127.0.0.1 only. Its data lives on a fixed-size ext4 image, so it
@@ -32,10 +33,14 @@ if [ ! -s "$root/.secrets/runtime.env" ]; then
     (umask 077; printf 'MERIDIAN_ADMIN_TOKEN=%s\n' "$(openssl rand -hex 32)" > "$root/.secrets/runtime.env")
     chown "$user:$user" "$root/.secrets/runtime.env"
 fi
+memory=${MERIDIAN_MEMORY:-}
+if [ -z "$memory" ] && [ -f "$root/.env" ]; then
+    memory=$(sed -n 's/^MERIDIAN_MEMORY=//p' "$root/.env")
+fi
 cat > "$root/.env" <<EOF
 MERIDIAN_DATA_DIR=$data/data/app
 MERIDIAN_PORT=$port
-MERIDIAN_MEMORY=3g
+MERIDIAN_MEMORY=${memory:-3g}
 MERIDIAN_CPUS=2
 EOF
 chown "$user:$user" "$root/.env"

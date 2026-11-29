@@ -1,0 +1,115 @@
+{
+  "endpoint": "/api/stats",
+  "date_utc": "2026-11-28",
+  "before_commit": "5de355dee1c87acae86667a852082c549a9c99c9",
+  "after_commit": "6471ff12165737d95b850d31ec0fc6b52e02b2a9",
+  "method": "Five HTTP 200 responses per release and window on the production container loopback. Requests ran serially using a new HTTP connection and identity encoding, timed from request start through the last response byte. Normal service traffic continued. The audit window includes the extra minute used by the map. For the exactly six-hour baseline, one initial sample was followed by four later samples against the same fixed interval.",
+  "windows": [
+    {
+      "window": "audit",
+      "start_utc": "2026-11-28T12:30:47.488Z",
+      "end_utc": "2026-11-28T18:31:47.488Z",
+      "observations": 16553,
+      "profile_band_groups": 9,
+      "response_bytes": 4510,
+      "identical_response_sha256": "b966aba7c9244458c38f7af21642fc46bedd6476bc0d1c870a0ce3a13df9ddf9",
+      "before_ms": [
+        3927.703,
+        3871.157,
+        3798.892,
+        3778.867,
+        3868.317
+      ],
+      "after_ms": [
+        53.84,
+        26.968,
+        32.872,
+        26.999,
+        42.652
+      ],
+      "before_median_ms": 3868.317,
+      "after_median_ms": 32.872,
+      "median_speedup": 117.68,
+      "before_measured_utc": "2026-11-28T18:43:57.285136+00:00",
+      "after_measured_utc": "2026-11-28T18:59:25.334479+00:00"
+    },
+    {
+      "window": "six_hours",
+      "start_utc": "2026-11-28T12:30:47.488Z",
+      "end_utc": "2026-11-28T18:30:47.488Z",
+      "observations": 16485,
+      "profile_band_groups": 9,
+      "response_bytes": 4471,
+      "identical_response_sha256": "5da4f1a9ea49095b0f98fe59d1076be9df891a6bb9bacb8d1078b585304edecd",
+      "before_ms": [
+        3833.022,
+        3883.569,
+        3907.377,
+        3938.533,
+        3886.933
+      ],
+      "after_ms": [
+        46.184,
+        40.711,
+        23.69,
+        23.324,
+        48.342
+      ],
+      "before_median_ms": 3886.933,
+      "after_median_ms": 40.711,
+      "median_speedup": 95.48,
+      "before_measured_utc": "2026-11-28T18:52:27.929619+00:00",
+      "after_measured_utc": "2026-11-28T18:59:25.518646+00:00"
+    }
+  ],
+  "server_after": {
+    "image": "meridian-tdoa:6471ff121657",
+    "started_utc": "2026-11-28T18:59:01.78003906Z",
+    "health": "healthy",
+    "memory_limit_bytes": 10737418240,
+    "restarts": 0
+  },
+  "database_after": {
+    "eligible": 18117,
+    "stats_rows": 18117,
+    "missing_stats": 0,
+    "ineligible_stats": 0,
+    "audit_stats_rows": 16553,
+    "integrity": "ok",
+    "foreign_key_errors": 0,
+    "expiry_index": [
+      "mode",
+      "end_ms"
+    ],
+    "stats_index": [
+      "start_ms"
+    ],
+    "planner_stats": [
+      [
+        "emissions",
+        "emissions_expiry",
+        "18117 18117 34"
+      ],
+      [
+        "observation_stats",
+        "observation_stats_start",
+        "18117 34"
+      ]
+    ],
+    "inspector_sqlite": "3.40.1",
+    "expiry_plan": [
+      "SEARCH emissions USING INDEX emissions_expiry (mode=? AND end_ms<?)"
+    ],
+    "stats_plan": [
+      "SEARCH observation_stats USING INDEX observation_stats_start (start_ms>? AND start_ms<?)"
+    ]
+  },
+  "public_check": {
+    "url": "https://meridian.145500.xyz/api/stats",
+    "window": "audit",
+    "http_status": 200,
+    "elapsed_ms": 518.939,
+    "method": "Single HTTPS request from the audit client with curl compression enabled. Time includes network transfer and TLS.",
+    "response_sha256": "b966aba7c9244458c38f7af21642fc46bedd6476bc0d1c870a0ce3a13df9ddf9"
+  }
+}

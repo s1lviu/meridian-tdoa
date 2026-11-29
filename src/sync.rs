@@ -255,6 +255,7 @@ pub fn emission(
         detected: true,
         spectrum: vec![],
         processed_at: chrono::Utc::now().to_rfc3339(),
+        timing_review: None,
         reference: Some(VerifiedReference {
             node_utc: None,
             profile: "mlat_v1".into(),

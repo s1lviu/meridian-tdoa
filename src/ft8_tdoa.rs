@@ -490,20 +490,22 @@ pub fn analyze(path: &Path) -> Result<Analysis> {
                     detected: true,
                     spectrum: vec![],
                     processed_at: Utc::now().to_rfc3339(),
-                    reference: None,
+                    timing_review: None,
+                    reference: Some(VerifiedReference {
+                        node_utc: None,
+                        profile: PROFILE.into(),
+                        three_receivers: None,
+                        cw: vec![],
+                        ft8: Some(evidence),
+                    }),
                     excluded: vec![],
                 };
-                pipeline::locate_receptions(&mut e);
+                pipeline::locate_recorded(&mut e, m.review_timing_pairs);
                 if e.estimate.is_some() {
                     e.reason = None;
                 }
-                e.reference = Some(VerifiedReference {
-                    node_utc: None,
-                    profile: PROFILE.into(),
-                    three_receivers: protocol::comparison(&e),
-                    cw: vec![],
-                    ft8: Some(evidence),
-                });
+                let three = protocol::comparison(&e);
+                e.reference.as_mut().unwrap().three_receivers = three;
                 emissions.push(e);
             }
             slot += 15;
@@ -677,6 +679,7 @@ pub(crate) mod tests {
                 note: "synthetic test".into(),
             },
             emission_verified: false,
+            review_timing_pairs: false,
             identity: None,
             receivers,
             rejected_receivers: vec![],

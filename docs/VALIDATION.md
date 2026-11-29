@@ -76,6 +76,20 @@ The 32 identified DCF77 fixes contained the PTB position in both the 68% ellipse
 
 A separate DCF77 commissioning attempt at 20:28 UTC delivered four IQ files. The automatic phase-code verification did not qualify this window, so it added no DCF77 position or field latency sample.
 
+## Offline replay of the November 29 archive
+
+The generic detector ran on all 45 archived FT8 captures in the inventory. All 313 receiver recordings matched their recorded SHA-256 hashes. Of 568 occupied sub-bands, five correlated across receivers. All five lay in the same part of the 40 m band, in five different recordings, outside every overlapping archived FT8 decode. Three reproduced on the same receiver pair in both halves of their recording. Four still correlated after trimming 500 Hz from the lower analysis edge. These observations could include repeated receptions of one emission. The modulation and number of distinct transmitters remain unknown. One four-receiver observation produced a single region on the full set of delays but lost it on every single-pair omission. The five observations yielded zero stable locations.
+
+Separately, 152 previously unlocated observations had a connected network with four or more synchronized independent receivers, at least one redundant cycle of accepted delays and no fully connected quartet. Every cycle had to close within the greater of 250 µs and five times its combined timing uncertainty. The global solver then used all accepted delays. To count as stable, a single bounded 95% region had to survive removing each pair in turn with at least four receivers still connected. Each refitted centre had to lie inside the original contour and vice versa.
+
+| Previous result | Observations | Single region with all delays | Stable under every omission |
+|---|---:|---:|---:|
+| No region | 82 | 34 | 12 |
+| Ambiguous | 70 | 39 | 28 |
+| Total | 152 | 73 | 40 |
+
+The 40 stable observations came from 34 recordings, with 11 on LF and 29 on MF. The median maximum radius of their 95% contours was 142 km. Thirteen had a radius of 100 km or less. The unknown transmitter positions preclude an independent measurement of location error. The ten previously located observations used as positive controls remained stable. [Methods and per-observation evidence](../evidence/offline-rf-reanalysis-2026-11-29.json)
+
 ## Bundled recording (2020, three receivers)
 
 hcab14/TDoA, 13 August 2020, DCF77 at HB9ODP, JO51xl and pa0rdt. Pair delays −427.89, +84.35 and +513.32 µs (sinc resampling; 2 s windows). Three receivers leave two mirror solutions: **50.017° N, 9.029° E (1.4 km from the PTB reference, 95% region 51 km)** and 49.13° S, 173.75° W. The result stays **undetermined**: choosing the hypothesis near DCF77 because it is near DCF77 would contaminate the evaluation. Invalidating one receiver's GNSS state in memory (`fault_receiver=pa0rdt`) leaves two synchronized receivers and no region.
@@ -96,6 +110,17 @@ hcab14/TDoA, 13 August 2020, DCF77 at HB9ODP, JO51xl and pa0rdt. Pair delays −
 ## Uncertainty model
 
 Pair delays are reduced by least squares to n−1 independent differences whose covariance combines pair noise (scaled up when cycles do not close) with a per-receiver timing term; the position fit uses this generalized covariance on the WGS84 ellipsoid and is scaled up (never down) by its own χ²/(n−3). The 95% region is the Δχ² = 5.991 contour; a local east/north covariance feeds the emitter registry, which fuses fixes by covariance intersection so that errors shared between fixes of one station (ionosphere, antennas) are never assumed to average out.
+
+## Statistics response time on the production server
+
+On 28 November 2026 we timed five complete HTTP responses from `/api/stats` over loopback before and after storing the per-observation statistics in SQLite. Each interval produced byte-identical responses across both releases.
+
+| Fixed UTC interval | Observations | Median before | Median after |
+|---|---:|---:|---:|
+| 12:30:47.488–18:31:47.488 (map window, including its extra minute) | 16,553 | 3,868.317 ms | 32.872 ms |
+| 12:30:47.488–18:30:47.488 (exactly six hours) | 16,485 | 3,886.933 ms | 40.711 ms |
+
+The public HTTPS endpoint returned the same map-window response in 518.939 ms in a single request from the audit client. [Individual timings, response hashes and database checks](../evidence/stats-performance-2026-11-28.json)
 
 ## Not established
 
