@@ -164,8 +164,6 @@ function drawSingles() {
   }
 }
 
-const groupCenter = group => group.rows.length > 1 ? group.bounds.getCenter() : group.anchor;
-
 // Bins on opposite sides of a boundary can still put two count badges on top of one another.
 // Merge their actual footprints and repeat if the new center meets another badge.
 function separateGroups(groups) {
@@ -175,7 +173,7 @@ function separateGroups(groups) {
     merged = false;
     const cells = new Map(), kept = [];
     for (const group of groups) {
-      const p = map.project(groupCenter(group));
+      const p = map.project(group.centers.getCenter());
       const x = Math.floor(p.x / spacing), y = Math.floor(p.y / spacing);
       let neighbor;
       for (let dx = -1; dx <= 1 && !neighbor; dx++) for (let dy = -1; dy <= 1 && !neighbor; dy++) {
@@ -184,6 +182,7 @@ function separateGroups(groups) {
       }
       if (neighbor) {
         neighbor.group.rows.push(...group.rows);
+        neighbor.group.centers.extend(group.centers);
         neighbor.group.bounds.extend(group.bounds);
         merged = true;
       } else {
@@ -205,19 +204,25 @@ function drawTrackGroups() {
   overview.drawnKeys = new Set();
   const groups = new Map();
   const view = map.getSize();
+  const visible = map.getBounds();
   for (const { row, area } of overview.tracks) {
     const bounds = L.latLngBounds(visibleRing(area));
     const pixels = map.project(bounds.getSouthEast()).subtract(map.project(bounds.getNorthWest()));
     if (pixels.x > Math.min(150, view.x * 0.3) || pixels.y > Math.min(105, view.y * 0.24)) {
       overview.wide.push(row);
-      continue;
     }
+    // Group visible region centers and keep their full uncertainty bounds for inspection.
     const anchor = visiblePoint(area.anchor);
+    if (!visible.contains(anchor)) continue;
     const point = map.project(anchor);
     const key = Math.floor(point.x / 60) + "/" + Math.floor(point.y / 44);
     let group = groups.get(key);
-    if (!group) { group = { rows: [], bounds: L.latLngBounds([]), anchor }; groups.set(key, group); }
+    if (!group) {
+      group = { rows: [], centers: L.latLngBounds([]), bounds: L.latLngBounds([]) };
+      groups.set(key, group);
+    }
     group.rows.push(row);
+    group.centers.extend(anchor);
     group.bounds.extend(bounds);
   }
   const wide = $("wide-group");
@@ -227,16 +232,14 @@ function drawTrackGroups() {
   ambiguous.hidden = !resultRows.ambiguous.length || !!state.selected;
   ambiguous.textContent = "Ambiguous · " + resultRows.ambiguous.length;
   if (state.selected) return;
-  const visible = map.getBounds().pad(0.08);
   const hitSize = matchMedia("(pointer: coarse)").matches ? 44 : 24;
   for (const group of separateGroups([...groups.values()])) {
-    if (!visible.intersects(group.bounds)) continue;
     for (const row of group.rows) overview.drawnKeys.add(row.id);
     const many = group.rows.length > 1, first = group.rows[0];
     const title = many ? group.rows.length + " located emitters in this area" : first.name;
     const html = many ? '<span class="area-count">' + group.rows.length + '</span>'
       : '<span class="area-symbol"></span><span class="tx-label">' + esc(first.name) + '</span>';
-    const marker = L.marker(groupCenter(group), { title, autoPanOnFocus: false,
+    const marker = L.marker(group.centers.getCenter(), { title, autoPanOnFocus: false,
       icon: L.divIcon({ className: "overview-marker", html, iconSize: [hitSize, hitSize], iconAnchor: [hitSize / 2, hitSize / 2] }) })
       .on("click", () => many ? selectGroup("Located emitters", group.rows, group.bounds) : selectTrack(first.id)).addTo(tracksLayer);
     const el = marker.getElement();

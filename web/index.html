@@ -43,9 +43,9 @@
     <script defer src="/vendor/leaflet/leaflet.js"></script>
     <script defer src="/vendor/lucide.js"></script>
     <script defer src="/results.js?v=03852125"></script>
-    <script defer src="/map-view.js?v=03852125"></script>
+    <script defer src="/map-view.js?v=4035151f"></script>
     <script defer src="/inspection.js?v=401d8555"></script>
-    <script defer src="/app.js?v=03852125"></script>
+    <script defer src="/app.js?v=8490ad34"></script>
   </head>
   <body>
     <header class="topbar">
@@ -70,14 +70,15 @@
         <div class="map-overlay top">
           <span id="mode-badge" class="badge live" aria-label="Live · own RF only">LIVE<span class="rf-origin"> · OWN RF ONLY</span></span>
           <button id="ambiguous-map" class="map-button" hidden></button>
-          <button id="wide-group" class="map-button" hidden></button>
+          <button id="wide-group" class="map-button" title="List emitters with broad 95% regions at this zoom" hidden></button>
           <button id="new-observations" class="map-button" hidden></button>
         </div>
         <div class="map-overlay bottom">
           <details id="map-key">
             <summary><i data-lucide="layers"></i> Map key</summary>
             <div class="legend">
-              <span><b class="key track"></b>Located emitter · 95% region on selection</span>
+              <span><b class="key track"></b>Estimated region center · select for 95% region</span>
+              <span>Numbered markers group nearby emitters.</span>
               <span><b class="key hyp"></b>Possible transmitter region</span>
               <span><b class="key fix"></b>Individual fix</span>
               <span><b class="key rx-used"></b>Receiver used in fix</span>

@@ -216,7 +216,7 @@ function mapStatus() {
   const data = state.data;
   const observations = data ? `${data.truncated ? "Newest " : ""}${data.total} ${data.total === 1 ? "observation" : "observations"} in window` : "Loading observations…";
   const parts = [mapErrors.has("observations") ? "Observations unavailable" : observations,
-    mapErrors.has("tracks") ? "Located emitters unavailable" : tracksReady ? `${state.tracks.length} located` : "Loading located emitters…"];
+    mapErrors.has("tracks") ? "Located emitters unavailable" : tracksReady ? `${state.tracks.length} located ${state.tracks.length === 1 ? "emitter" : "emitters"}` : "Loading located emitters…"];
   if (data?.live_enabled === false) parts.push("capture off on this server");
   if (state.stream === "reconnecting") parts.push("live updates reconnecting…");
   setStatus(parts.join(" · "), mapErrors.size || state.stream !== "open" ? "warn" : "ok");
