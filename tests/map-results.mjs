@@ -44,6 +44,7 @@ export async function checkMapResults(browser, base, evidence, mobile) {
     addTrack("TEST-60", -43, -73); addTrack("TEST-61", -1, 37);
     addTrack("TEST-62", 63, -119); addTrack("TEST-63", 31, -18);
     addTrack("WIDE", 30, -20, 10000);
+    addTrack("NEIGHBOR", 30.2, -19.8);
     const emissions = [observation];
     const mapGate = Promise.withResolvers(), statsGate = Promise.withResolvers();
     await page.route("**/api/map?**", async route => {
@@ -79,6 +80,9 @@ export async function checkMapResults(browser, base, evidence, mobile) {
     assert.equal(await page.locator("#map-key summary").isVisible(), true);
     assert.equal(await page.locator("#wide-group").isVisible(), true);
     assert.ok(await page.locator(".overview-marker").count() < tracks.length);
+    const represented = await page.locator(".overview-marker").evaluateAll(markers =>
+      markers.reduce((total, marker) => total + Number(marker.querySelector(".area-count")?.textContent || 1), 0));
+    assert.equal(represented, tracks.length, "Every emitter in this world view belongs to a map marker");
     const overlaps = selector => page.evaluate(selector => {
       const boxes = [...document.querySelectorAll(selector)].filter(el => getComputedStyle(el).visibility === "visible").map(el => el.getBoundingClientRect());
       return { count: boxes.length, collision: boxes.some((a, i) => boxes.slice(i + 1).some(b => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top)) };
@@ -89,11 +93,26 @@ export async function checkMapResults(browser, base, evidence, mobile) {
     await page.locator("#wide-group").click();
     assert.equal(await page.locator("#group-list button").filter({ hasText: "WIDE" }).count(), 1);
     await page.locator("#inspector-close").click();
+    const view = () => page.evaluate(() => [map.getCenter().lat, map.getCenter().lng, map.getZoom()]);
+    const opening = await view();
+    // Both fixes lie in the same locator cell. One uncertainty region spans continents.
+    await page.evaluate(() => map.setView([30.5, -19], 9, { animate: false }));
+    const cell = page.getByRole("button", { name: "2 located emitters in this area" });
+    assert.equal(await cell.count(), 1);
+    const marker = await cell.boundingBox(), mapBox = await page.locator("#map").boundingBox();
+    assert.ok(Math.abs(marker.x + marker.width / 2 - mapBox.x - mapBox.width / 2) <= 2);
+    assert.ok(Math.abs(marker.y + marker.height / 2 - mapBox.y - mapBox.height / 2) <= 2);
+    if (mobile) await cell.tap(); else await cell.click();
+    assert.deepEqual((await page.locator("#group-list .call").allTextContents()).sort(), ["NEIGHBOR", "WIDE"]);
+    await page.locator("#group-list button").filter({ hasText: "WIDE" }).click();
+    await page.locator(".selected-track").waitFor();
+    await page.locator("#inspector-close").click();
+    await page.locator("#search").fill("WIDE");
+    assert.equal(await page.getByRole("button", { name: "WIDE", exact: true }).count(), 1);
+    await page.evaluate(([lat, lon, zoom]) => map.setView([lat, lon], zoom, { animate: false }), opening);
     await page.locator("#search").fill("SAME");
     assert.equal(await page.locator("#located-count").textContent(), "2");
     const group = page.getByRole("button", { name: "2 located emitters in this area" });
-    const view = () => page.evaluate(() => [map.getCenter().lat, map.getCenter().lng, map.getZoom()]);
-    const opening = await view();
     if (mobile) await group.tap(); else { await group.focus(); await group.press("Enter"); }
     assert.equal(await page.locator("#group-list button").count(), 2);
     await page.locator("#group-list button").filter({ hasText: "SAME-B" }).click();
