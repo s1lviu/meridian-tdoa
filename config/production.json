@@ -1,6 +1,10 @@
 {
   "listen": "0.0.0.0:3000",
   "live_enabled": true,
+  "retention": {
+    "result_days": 7,
+    "negative_result_days": 7
+  },
   "monitor": {
     "target_id": "dcf77-validation",
     "additional_target_ids": [
