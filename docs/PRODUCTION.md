@@ -61,14 +61,15 @@ KiwiSDR operators publish whether external software may connect (`ext_api`) and 
   "unverified_iq_hours": 0,
   "capture_metadata_days": 30,
   "job_days": 30,
-  "result_days": 90,
+  "result_days": 7,
   "negative_result_days": 7
 }
 ```
 
 - Raw IQ of a capture with nothing worth keeping (no verified callsign, no transmission timed at two receivers, no correlated emission) is deleted as soon as processing ends. Verified IQ stays 24 h.
 - Small evidence files (manifest, source checks, verifier scores, hashes) stay 30 days.
-- Observations stay 90 days; coverage-only rows (nothing detected) 7 days; jobs 30 days.
+- The production profile keeps live observations, including coverage-only rows, for seven days after the recording ends. The same sweep removes their map summaries and statistics and rebuilds affected emitter tracks. SQLite reuses the freed pages for incoming observations. Jobs stay 30 days.
+- Configurations that omit `retention.result_days` use the 90-day application default.
 - `MERIDIAN_CAPTURE_QUOTA_BYTES` (default 2 GiB) is a rolling quota: concurrent CLI and server captures reserve space before recording. The oldest eligible IQ is evicted first. A full quota skips a window and the scheduler tries again at its next interval.
 
 The SigMF importer shares the capture quota. In-progress captures hold a filesystem reservation. A background sweep applies the retention rules every ten minutes. Back up `data/meridian.sqlite` with SQLite's online backup (`sqlite3 data/meridian.sqlite ".backup backup.sqlite"`) or stop the service and copy `data/`.

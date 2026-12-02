@@ -27,6 +27,8 @@ JSON over the same origin as the map. Times are RFC 3339 UTC. Request bodies are
 
 ## Observations
 
+The production server retains live observations and their statistics for seven days after the recording ends. The cleanup runs every ten minutes.
+
 `GET /api/map?start=…&end=…&band=all` requires an increasing UTC interval. It returns normal live observations whose recording overlaps the interval, newest first. The optional band uses the same names as `/api/emissions`. Each entry in `observations` has an ID, time, frequency, callsign when known, signal profile and confirmed receiver count. A single fix has an `estimate`. An ambiguous observation carries each measured alternative in `hypotheses`. A heard observation without a region has neither field.
 
 Each region includes its measured centre. FT8 and identified node summaries carry the extrema used to draw the locator outline in `bounds` ordered south, west, north, east. West can exceed east across the date line. Other profiles carry the measured polygon. The detail route serves the full evidence and contours. `total` counts all matching recording rows in the returned window, including silent ones. `truncated` is true when the window includes only the newest 50,000 rows. `live_enabled` reports whether capture is enabled on the server.
